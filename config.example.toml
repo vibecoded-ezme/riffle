@@ -1,0 +1,62 @@
+# riffle configuration
+#
+# Default location:
+#   ${XDG_CONFIG_HOME:-~/.config}/riffle/config.toml
+# Override with --config PATH or the RIFFLE_CONFIG environment variable.
+# Use --show-config to see the effective settings for a URL.
+
+# Connections used when no domain rule matches.
+default_connections = 4
+
+# Default hard cap. A domain rule may override it (raise or lower it).
+max_connections = 16
+
+# Do not create more chunks than this many bytes each. Small files therefore
+# use fewer connections. Set to 0 to always use the requested split count.
+min_chunk_size = 1048576
+
+# Retries per chunk before the whole download fails.
+max_retries = 5
+
+# HTTP timeouts in seconds.
+connect_timeout_secs = 15
+read_timeout_secs = 60
+
+user_agent = "riffle/0.1"
+
+# ---------------------------------------------------------------------------
+# Per-domain rules
+# ---------------------------------------------------------------------------
+# Keys are case-insensitive glob patterns matched against the URL host:
+#   "example.com"       exact host
+#   "*.example.com"     any subdomain (does NOT match the apex "example.com")
+#   "cdn?.example.*"    ? matches one character, * matches any run
+#
+# The most specific matching rule wins: an exact host beats a pattern, and
+# among patterns the one with the longest literal text wins.
+#
+# connections      default split count for this host
+# max_connections  hard cap for this host (overrides the global cap)
+# user_agent       override the global user agent
+# headers          extra request headers (e.g. Referer, Cookie, Authorization)
+
+# A host that only tolerates two connections.
+[domains."slow.example.com"]
+connections = 2
+max_connections = 2
+
+# Ask for eight connections on every subdomain of archive.org.
+[domains."*.archive.org"]
+connections = 8
+
+# A CDN that allows ten connections per client and wants a real UA.
+[domains."files.example.net"]
+connections = 10
+max_connections = 10
+user_agent = "Mozilla/5.0 (compatible; riffle)"
+headers = { Referer = "https://example.net/" }
+
+# Exact host rules beat wildcard rules, so this wins for example.com itself.
+[domains."example.com"]
+connections = 1
+max_connections = 1
