@@ -52,6 +52,38 @@ pub struct Cli {
     #[arg(long)]
     pub insecure: bool,
 
+    /// Overwrite an existing output file instead of refusing
+    #[arg(short = 'f', long)]
+    pub force: bool,
+
+    /// Expected SHA-256 of the finished file (64 hex characters)
+    #[arg(long, value_name = "HEX")]
+    pub sha256: Option<String>,
+
+    /// Refuse files larger than this many bytes (0 = unlimited)
+    #[arg(long, value_name = "BYTES")]
+    pub max_size: Option<u64>,
+
+    /// Free space to leave on the output filesystem
+    #[arg(long, value_name = "BYTES")]
+    pub min_free_space: Option<u64>,
+
+    /// Accept-Encoding value (use "identity" to disable compression)
+    #[arg(long, value_name = "VALUE")]
+    pub accept_encoding: Option<String>,
+
+    /// HTTP version: auto, 1.1, 2 or 3
+    #[arg(long, value_name = "VERSION")]
+    pub http_version: Option<String>,
+
+    /// Maximum decoded/encoded size ratio (0 = unlimited)
+    #[arg(long, value_name = "RATIO")]
+    pub max_decompression_ratio: Option<u64>,
+
+    /// Allow loopback/private addresses and redirects
+    #[arg(long)]
+    pub allow_private: bool,
+
     /// Print the loaded config and the effective settings per URL, then exit
     #[arg(long)]
     pub show_config: bool,

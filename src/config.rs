@@ -6,6 +6,10 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+const HARD_MAX_CONNECTIONS: usize = 128;
+const HARD_MAX_RETRIES: u32 = 100;
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
 fn default_connections() -> usize {
     4
 }
@@ -24,6 +28,21 @@ fn default_connect_timeout() -> u64 {
 fn default_read_timeout() -> u64 {
     60
 }
+fn default_max_file_size() -> u64 {
+    100 * 1024 * 1024 * 1024
+}
+fn default_min_free_space() -> u64 {
+    64 * 1024 * 1024
+}
+fn default_accept_encoding() -> String {
+    "gzip, deflate, br, zstd".to_string()
+}
+fn default_http_version() -> String {
+    "auto".to_string()
+}
+fn default_max_decompression_ratio() -> u64 {
+    1000
+}
 fn default_user_agent() -> String {
     concat!("riffle/", env!("CARGO_PKG_VERSION")).to_string()
 }
@@ -37,6 +56,11 @@ pub struct Config {
     pub max_retries: u32,
     pub connect_timeout_secs: u64,
     pub read_timeout_secs: u64,
+    pub max_file_size: u64,
+    pub min_free_space: u64,
+    pub accept_encoding: String,
+    pub http_version: String,
+    pub max_decompression_ratio: u64,
     pub user_agent: String,
     pub domains: HashMap<String, DomainRule>,
 }
@@ -50,6 +74,11 @@ impl Default for Config {
             max_retries: default_max_retries(),
             connect_timeout_secs: default_connect_timeout(),
             read_timeout_secs: default_read_timeout(),
+            max_file_size: default_max_file_size(),
+            min_free_space: default_min_free_space(),
+            accept_encoding: default_accept_encoding(),
+            http_version: default_http_version(),
+            max_decompression_ratio: default_max_decompression_ratio(),
             user_agent: default_user_agent(),
             domains: HashMap::new(),
         }
@@ -73,6 +102,11 @@ pub struct Settings {
     pub max_retries: u32,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
+    pub max_file_size: u64,
+    pub min_free_space: u64,
+    pub accept_encoding: String,
+    pub http_version: String,
+    pub max_decompression_ratio: u64,
     pub user_agent: String,
     pub headers: Vec<(String, String)>,
     pub matched_domain: Option<String>,
@@ -92,11 +126,17 @@ impl Config {
         let Some(path) = path else {
             return Ok((Self::default(), None));
         };
+        if let Ok(metadata) = fs::metadata(&path) {
+            if metadata.len() > MAX_CONFIG_BYTES {
+                bail!("config file {} is too large", path.display());
+            }
+        }
         match fs::read_to_string(&path) {
             Ok(text) => {
                 let mut config: Self = toml::from_str(&text)
                     .with_context(|| format!("parsing config {}", path.display()))?;
                 config.validate()?;
+                warn_if_config_is_world_readable(&path, &config);
                 Ok((config, Some(path)))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -122,6 +162,10 @@ impl Config {
         }
         if self.user_agent.trim().is_empty() {
             bail!("user_agent must not be empty");
+        }
+        validate_http_version(&self.http_version)?;
+        if self.accept_encoding.trim().is_empty() {
+            bail!("accept_encoding must not be empty");
         }
         for (pattern, rule) in &self.domains {
             if rule.connections == Some(0) {
@@ -153,7 +197,7 @@ impl Config {
         let max = rule
             .and_then(|(_, rule)| rule.max_connections)
             .unwrap_or(self.max_connections)
-            .max(1);
+            .clamp(1, HARD_MAX_CONNECTIONS);
         let connections = requested.min(max);
         if connections < requested && !quiet {
             let reason = rule
@@ -168,11 +212,21 @@ impl Config {
         }
 
         let mut headers = Vec::new();
-        if let Some((_, rule)) = rule {
-            headers.extend(rule.headers.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if let Some((pattern, rule)) = rule {
+            for (name, value) in &rule.headers {
+                if crate::security::is_reserved_header(name) {
+                    bail!(
+                        "domains[\"{pattern}\"].headers contains `{name}`, which is managed by riffle"
+                    );
+                }
+                headers.push((name.clone(), value.clone()));
+            }
         }
         for raw in cli_headers {
             let (name, value) = parse_header_arg(raw)?;
+            if crate::security::is_reserved_header(&name) {
+                bail!("header `{name}` is managed by riffle and cannot be overridden");
+            }
             headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
             headers.push((name, value));
         }
@@ -185,9 +239,14 @@ impl Config {
             connections,
             max_connections: max,
             min_chunk_size: self.min_chunk_size,
-            max_retries: self.max_retries,
+            max_retries: self.max_retries.min(HARD_MAX_RETRIES),
             connect_timeout: Duration::from_secs(self.connect_timeout_secs.max(1)),
             read_timeout: Duration::from_secs(self.read_timeout_secs.max(1)),
+            max_file_size: self.max_file_size,
+            min_free_space: self.min_free_space,
+            accept_encoding: self.accept_encoding.clone(),
+            http_version: self.http_version.clone(),
+            max_decompression_ratio: self.max_decompression_ratio,
             user_agent,
             headers,
             matched_domain: rule.map(|(pattern, _)| pattern.to_string()),
@@ -216,6 +275,13 @@ fn parse_header_arg(raw: &str) -> Result<(String, String)> {
         bail!("invalid header `{raw}`: line breaks are not allowed");
     }
     Ok((name.to_string(), value.to_string()))
+}
+
+pub fn validate_http_version(value: &str) -> Result<()> {
+    match value {
+        "auto" | "1.1" | "2" | "3" => Ok(()),
+        other => bail!("http_version must be auto, 1.1, 2 or 3 (got `{other}`)"),
+    }
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -261,9 +327,40 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pi == pattern.len()
 }
 
+fn warn_if_config_is_world_readable(path: &Path, config: &Config) {
+    let has_sensitive_headers = config.domains.values().any(|rule| {
+        rule.headers
+            .keys()
+            .any(|name| crate::security::is_sensitive_header(name))
+    });
+    if !has_sensitive_headers {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = fs::metadata(path) {
+            if metadata.permissions().mode() & 0o077 != 0 {
+                eprintln!(
+                    "warning: {} contains sensitive headers but is readable by other users; consider chmod 600",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::glob_match;
+    use super::{glob_match, validate_http_version};
+
+    #[test]
+    fn http_versions_are_validated() {
+        for value in ["auto", "1.1", "2", "3"] {
+            assert!(validate_http_version(value).is_ok());
+        }
+        assert!(validate_http_version("4").is_err());
+    }
 
     #[test]
     fn globs() {

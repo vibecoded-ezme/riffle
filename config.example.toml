@@ -22,6 +22,25 @@ max_retries = 5
 connect_timeout_secs = 15
 read_timeout_secs = 60
 
+# Content codings to offer. Downloaded bytes are ranges of the encoded
+# representation and are decompressed after the transfer completes.
+# Set to "identity" to disable compression.
+accept_encoding = "gzip, deflate, br, zstd"
+
+# auto = negotiate HTTP/2 or HTTP/1.1; also accepts 1.1, 2, 3.
+# HTTP/3 needs a build with --features http3.
+http_version = "auto"
+
+# Maximum decoded/encoded size ratio for compressed transfers.
+# Set to 0 to disable the ratio limit.
+max_decompression_ratio = 1000
+
+# Refuse server-declared files larger than this (0 = unlimited).
+max_file_size = 107374182400
+
+# Keep at least this much space free on the output filesystem.
+min_free_space = 67108864
+
 user_agent = "riffle/0.1"
 
 # ---------------------------------------------------------------------------

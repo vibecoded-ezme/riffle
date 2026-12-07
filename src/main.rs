@@ -2,7 +2,11 @@ mod cli;
 mod config;
 mod download;
 mod progress;
+mod security;
 mod state;
+
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("riffle only supports 64-bit targets");
 
 use std::path::Path;
 
@@ -11,8 +15,9 @@ use clap::Parser;
 use url::Url;
 
 use crate::cli::Cli;
-use crate::config::Config;
+use crate::config::{validate_http_version, Config};
 use crate::download::{download, Options, Target};
+use crate::security::{parse_sha256_hex, redact_header_value, redact_url_text, redacted_url};
 
 fn main() {
     let cli = Cli::parse();
@@ -27,6 +32,9 @@ async fn run(cli: Cli) -> Result<()> {
     if cli.connections == Some(0) {
         bail!("--connections must be at least 1");
     }
+    if let Some(value) = &cli.http_version {
+        validate_http_version(value)?;
+    }
 
     let (config, config_path) = Config::load(cli.config.as_deref(), cli.no_config)?;
 
@@ -39,18 +47,54 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     let targets = make_targets(&cli)?;
+    let expected_sha256 = cli.sha256.as_deref().map(parse_sha256_hex).transpose()?;
+
     for (index, raw_url) in cli.urls.iter().enumerate() {
-        let url = Url::parse(raw_url).with_context(|| format!("invalid URL `{raw_url}`"))?;
+        let url = Url::parse(raw_url)
+            .with_context(|| format!("invalid URL `{}`", redact_url_text(raw_url)))?;
         match url.scheme() {
             "http" | "https" => {}
             other => bail!("unsupported URL scheme `{other}` (only http and https)"),
         }
-        let settings = config.resolve(url.host_str(), cli.connections, &cli.headers, cli.quiet)?;
+        if url.scheme() == "http" && !cli.quiet {
+            eprintln!(
+                "warning: downloading over plain HTTP; content and credentials are not protected"
+            );
+        }
+        if cli.insecure && !cli.quiet {
+            eprintln!("warning: TLS certificate validation is disabled by --insecure");
+        }
+        let mut settings =
+            config.resolve(url.host_str(), cli.connections, &cli.headers, cli.quiet)?;
+        if let Some(max_size) = cli.max_size {
+            settings.max_file_size = max_size;
+        }
+        if let Some(min_free_space) = cli.min_free_space {
+            settings.min_free_space = min_free_space;
+        }
+        if let Some(accept_encoding) = &cli.accept_encoding {
+            if accept_encoding.trim().is_empty() {
+                bail!("--accept-encoding must not be empty");
+            }
+            settings.accept_encoding = accept_encoding.clone();
+        }
+        if let Some(http_version) = &cli.http_version {
+            settings.http_version = http_version.clone();
+        }
+        if let Some(ratio) = cli.max_decompression_ratio {
+            settings.max_decompression_ratio = ratio;
+        }
+        if settings.http_version == "3" && url.scheme() != "https" {
+            bail!("HTTP/3 requires an https URL");
+        }
         let options = Options {
             resume: !cli.no_resume,
             insecure: cli.insecure,
             verbose: cli.verbose,
             quiet: cli.quiet,
+            force: cli.force,
+            expected_sha256,
+            allow_private: cli.allow_private,
         };
         download(url, targets[index].clone(), settings, options).await?;
     }
@@ -93,6 +137,14 @@ fn show_config(cli: &Cli, config: &Config, path: Option<&Path>) -> Result<()> {
     println!("max_retries = {}", config.max_retries);
     println!("connect_timeout_secs = {}", config.connect_timeout_secs);
     println!("read_timeout_secs = {}", config.read_timeout_secs);
+    println!("max_file_size = {}", config.max_file_size);
+    println!("min_free_space = {}", config.min_free_space);
+    println!("accept_encoding = {:?}", config.accept_encoding);
+    println!("http_version = {:?}", config.http_version);
+    println!(
+        "max_decompression_ratio = {}",
+        config.max_decompression_ratio
+    );
     println!("user_agent = {:?}", config.user_agent);
 
     if config.domains.is_empty() {
@@ -112,27 +164,65 @@ fn show_config(cli: &Cli, config: &Config, path: Option<&Path>) -> Result<()> {
                 print!(" user_agent={user_agent:?}");
             }
             if !rule.headers.is_empty() {
-                print!(" headers={:?}", rule.headers);
+                let headers: Vec<_> = rule
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name, redact_header_value(name, value)))
+                    .collect();
+                print!(" headers={headers:?}");
             }
             println!();
         }
     }
 
     for raw_url in &cli.urls {
-        let host = Url::parse(raw_url)
-            .ok()
+        let parsed = Url::parse(raw_url).ok();
+        let host = parsed
+            .as_ref()
             .and_then(|url| url.host_str().map(str::to_string));
-        let settings = config.resolve(host.as_deref(), cli.connections, &cli.headers, false)?;
-        println!("\n# effective settings for {raw_url}");
+        let display_url = parsed
+            .as_ref()
+            .map(redacted_url)
+            .unwrap_or_else(|| redact_url_text(raw_url));
+        let mut settings = config.resolve(host.as_deref(), cli.connections, &cli.headers, false)?;
+        if let Some(max_size) = cli.max_size {
+            settings.max_file_size = max_size;
+        }
+        if let Some(min_free_space) = cli.min_free_space {
+            settings.min_free_space = min_free_space;
+        }
+        if let Some(accept_encoding) = &cli.accept_encoding {
+            settings.accept_encoding = accept_encoding.clone();
+        }
+        if let Some(http_version) = &cli.http_version {
+            settings.http_version = http_version.clone();
+        }
+        if let Some(ratio) = cli.max_decompression_ratio {
+            settings.max_decompression_ratio = ratio;
+        }
+        println!("\n# effective settings for {display_url}");
         println!("host = {host:?}");
         println!("connections = {}", settings.connections);
         println!("max_connections = {}", settings.max_connections);
         println!("min_chunk_size = {}", settings.min_chunk_size);
         println!("max_retries = {}", settings.max_retries);
+        println!("max_file_size = {}", settings.max_file_size);
+        println!("min_free_space = {}", settings.min_free_space);
+        println!("accept_encoding = {:?}", settings.accept_encoding);
+        println!("http_version = {:?}", settings.http_version);
+        println!(
+            "max_decompression_ratio = {}",
+            settings.max_decompression_ratio
+        );
         println!("matched_domain = {:?}", settings.matched_domain);
         println!("user_agent = {:?}", settings.user_agent);
         if !settings.headers.is_empty() {
-            println!("headers = {:?}", settings.headers);
+            let headers: Vec<_> = settings
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), redact_header_value(name, value)))
+                .collect();
+            println!("headers = {headers:?}");
         }
     }
     Ok(())
