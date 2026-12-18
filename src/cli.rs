@@ -80,6 +80,10 @@ pub struct Cli {
     #[arg(long, value_name = "RATIO")]
     pub max_decompression_ratio: Option<u64>,
 
+    /// Abort the whole download after this many seconds (0 = unlimited)
+    #[arg(long, value_name = "SECONDS")]
+    pub max_download_secs: Option<u64>,
+
     /// Allow loopback/private addresses and redirects
     #[arg(long)]
     pub allow_private: bool,

@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -43,6 +44,9 @@ fn default_http_version() -> String {
 fn default_max_decompression_ratio() -> u64 {
     1000
 }
+fn default_max_download_secs() -> u64 {
+    86400
+}
 fn default_user_agent() -> String {
     concat!("riffle/", env!("CARGO_PKG_VERSION")).to_string()
 }
@@ -61,8 +65,9 @@ pub struct Config {
     pub accept_encoding: String,
     pub http_version: String,
     pub max_decompression_ratio: u64,
+    pub max_download_secs: u64,
     pub user_agent: String,
-    pub domains: HashMap<String, DomainRule>,
+    pub domains: BTreeMap<String, DomainRule>,
 }
 
 impl Default for Config {
@@ -79,8 +84,9 @@ impl Default for Config {
             accept_encoding: default_accept_encoding(),
             http_version: default_http_version(),
             max_decompression_ratio: default_max_decompression_ratio(),
+            max_download_secs: default_max_download_secs(),
             user_agent: default_user_agent(),
-            domains: HashMap::new(),
+            domains: BTreeMap::new(),
         }
     }
 }
@@ -107,6 +113,7 @@ pub struct Settings {
     pub accept_encoding: String,
     pub http_version: String,
     pub max_decompression_ratio: u64,
+    pub max_download_secs: u64,
     pub user_agent: String,
     pub headers: Vec<(String, String)>,
     pub matched_domain: Option<String>,
@@ -122,35 +129,48 @@ impl Config {
         let path = explicit
             .map(Path::to_path_buf)
             .or(from_env)
-            .or_else(default_config_path);
+            .or_else(default_config_path)
+            .map(expand_tilde);
         let Some(path) = path else {
             return Ok((Self::default(), None));
         };
-        if let Ok(metadata) = fs::metadata(&path) {
-            if metadata.len() > MAX_CONFIG_BYTES {
-                bail!("config file {} is too large", path.display());
-            }
-        }
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                let mut config: Self = toml::from_str(&text)
-                    .with_context(|| format!("parsing config {}", path.display()))?;
-                config.validate()?;
-                warn_if_config_is_world_readable(&path, &config);
-                Ok((config, Some(path)))
-            }
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if has_explicit_source {
-                    Err(anyhow::anyhow!(
+                    return Err(anyhow::anyhow!(
                         "config file {} does not exist",
                         path.display()
-                    ))
-                } else {
-                    Ok((Self::default(), None))
+                    ));
                 }
+                return Ok((Self::default(), None));
             }
-            Err(error) => Err(error).with_context(|| format!("reading config {}", path.display())),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading config {}", path.display()));
+            }
+        };
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("reading config {}", path.display()))?;
+        if !metadata.is_file() {
+            bail!("config path {} is not a regular file", path.display());
         }
+        if metadata.len() > MAX_CONFIG_BYTES {
+            bail!("config file {} is too large", path.display());
+        }
+        let mut text = String::new();
+        (&mut file)
+            .take(MAX_CONFIG_BYTES + 1)
+            .read_to_string(&mut text)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        if text.len() as u64 > MAX_CONFIG_BYTES {
+            bail!("config file {} is too large", path.display());
+        }
+        let mut config: Self =
+            toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?;
+        config.validate()?;
+        warn_if_config_is_world_readable(&path, &config);
+        Ok((config, Some(path)))
     }
 
     fn validate(&mut self) -> Result<()> {
@@ -163,16 +183,47 @@ impl Config {
         if self.user_agent.trim().is_empty() {
             bail!("user_agent must not be empty");
         }
+        reqwest::header::HeaderValue::from_str(&self.user_agent)
+            .context("user_agent is not a valid HTTP header value")?;
         validate_http_version(&self.http_version)?;
         if self.accept_encoding.trim().is_empty() {
             bail!("accept_encoding must not be empty");
         }
+        reqwest::header::HeaderValue::from_str(&self.accept_encoding)
+            .context("accept_encoding is not a valid HTTP header value")?;
         for (pattern, rule) in &self.domains {
+            if pattern.trim().is_empty() {
+                bail!("domain patterns must not be empty");
+            }
             if rule.connections == Some(0) {
                 bail!("domains[\"{pattern}\"].connections must be at least 1");
             }
             if rule.max_connections == Some(0) {
                 bail!("domains[\"{pattern}\"].max_connections must be at least 1");
+            }
+            if let Some(user_agent) = &rule.user_agent {
+                if user_agent.trim().is_empty() {
+                    bail!("domains[\"{pattern}\"].user_agent must not be empty");
+                }
+                reqwest::header::HeaderValue::from_str(user_agent).with_context(|| {
+                    format!("domains[\"{pattern}\"].user_agent is not a valid HTTP header value")
+                })?;
+            }
+            for (name, value) in &rule.headers {
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).with_context(|| {
+                    format!("domains[\"{pattern}\"].headers contains invalid header name `{name}`")
+                })?;
+                if crate::security::is_reserved_header(name) {
+                    bail!(
+                        "domains[\"{pattern}\"].headers contains `{name}`, which is managed by riffle"
+                    );
+                }
+                if value.contains(['\r', '\n']) {
+                    bail!("domains[\"{pattern}\"].headers[\"{name}\"] contains line breaks");
+                }
+                reqwest::header::HeaderValue::from_str(value).with_context(|| {
+                    format!("domains[\"{pattern}\"].headers[\"{name}\"] is not a valid HTTP header value")
+                })?;
             }
         }
         Ok(())
@@ -247,6 +298,7 @@ impl Config {
             accept_encoding: self.accept_encoding.clone(),
             http_version: self.http_version.clone(),
             max_decompression_ratio: self.max_decompression_ratio,
+            max_download_secs: self.max_download_secs,
             user_agent,
             headers,
             matched_domain: rule.map(|(pattern, _)| pattern.to_string()),
@@ -257,7 +309,7 @@ impl Config {
         self.domains
             .iter()
             .filter(|(pattern, _)| glob_match(pattern, host))
-            .max_by_key(|(pattern, _)| specificity(pattern))
+            .max_by_key(|(pattern, _)| (specificity(pattern), pattern.as_str()))
             .map(|(pattern, rule)| (pattern.as_str(), rule))
     }
 }
@@ -288,6 +340,26 @@ pub fn default_config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("riffle").join("config.toml"))
 }
 
+fn expand_tilde(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if text == "~" {
+        return dirs::home_dir().unwrap_or(path);
+    }
+    let rest = text.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            text.strip_prefix("~\\")
+        } else {
+            None
+        }
+    });
+    match rest {
+        Some(rest) => dirs::home_dir().map(|home| home.join(rest)).unwrap_or(path),
+        None => path,
+    }
+}
+
 fn specificity(pattern: &str) -> (u8, usize, usize) {
     let wildcards = pattern.chars().filter(|c| matches!(c, '*' | '?')).count();
     let literal = pattern.chars().count().saturating_sub(wildcards);
@@ -296,6 +368,35 @@ fn specificity(pattern: &str) -> (u8, usize, usize) {
 
 /// Case-insensitive glob matching supporting `*` and `?`.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        let pattern = pattern.as_bytes();
+        let text = text.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star: Option<usize> = None;
+        let mut star_match = 0usize;
+        while ti < text.len() {
+            if pi < pattern.len()
+                && (pattern[pi] == b'?' || pattern[pi].eq_ignore_ascii_case(&text[ti]))
+            {
+                pi += 1;
+                ti += 1;
+            } else if pi < pattern.len() && pattern[pi] == b'*' {
+                star = Some(pi);
+                pi += 1;
+                star_match = ti;
+            } else if let Some(star_pos) = star {
+                pi = star_pos + 1;
+                star_match += 1;
+                ti = star_match;
+            } else {
+                return false;
+            }
+        }
+        while pi < pattern.len() && pattern[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == pattern.len();
+    }
     let pattern = pattern.to_ascii_lowercase();
     let text = text.to_ascii_lowercase();
     let pattern: Vec<char> = pattern.chars().collect();
@@ -352,7 +453,7 @@ fn warn_if_config_is_world_readable(path: &Path, config: &Config) {
 
 #[cfg(test)]
 mod tests {
-    use super::{glob_match, validate_http_version};
+    use super::{glob_match, validate_http_version, Config};
 
     #[test]
     fn http_versions_are_validated() {
@@ -360,6 +461,38 @@ mod tests {
             assert!(validate_http_version(value).is_ok());
         }
         assert!(validate_http_version("4").is_err());
+    }
+
+    #[test]
+    fn empty_domain_user_agent_is_rejected() {
+        let mut config: Config =
+            toml::from_str("[domains.\"example.com\"]\nuser_agent = \"  \"").unwrap();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn empty_domain_pattern_is_rejected() {
+        let mut config: Config = toml::from_str("[domains.\"\"]\nconnections = 2").unwrap();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn invalid_or_reserved_domain_headers_are_rejected() {
+        let mut bad_name: Config =
+            toml::from_str("[domains.\"example.com\"]\nheaders = { \"bad name\" = \"x\" }")
+                .unwrap();
+        assert!(bad_name.validate().is_err());
+
+        let mut reserved: Config =
+            toml::from_str("[domains.\"example.com\"]\nheaders = { Host = \"evil\" }").unwrap();
+        assert!(reserved.validate().is_err());
+
+        let mut newline = Config::default();
+        newline.domains.insert(
+            "example.com".to_string(),
+            toml::from_str("headers = { X-Test = \"a\\nb\" }").unwrap(),
+        );
+        assert!(newline.validate().is_err());
     }
 
     #[test]

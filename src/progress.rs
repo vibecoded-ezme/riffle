@@ -1,7 +1,8 @@
+use std::io::IsTerminal;
 use std::sync::Arc;
 use std::time::Duration;
 
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 #[derive(Clone)]
 pub struct Progress {
@@ -13,6 +14,7 @@ struct Inner {
     overall: ProgressBar,
     chunks: Vec<ProgressBar>,
     verbose: bool,
+    interactive: bool,
 }
 
 impl Progress {
@@ -22,7 +24,14 @@ impl Progress {
             return Self { inner: None };
         }
 
-        let multi = MultiProgress::new();
+        let interactive = std::io::stderr().is_terminal()
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+        let target = if interactive {
+            ProgressDrawTarget::stderr()
+        } else {
+            ProgressDrawTarget::hidden()
+        };
+        let multi = MultiProgress::with_draw_target(target);
         let done: u64 = stats.iter().map(|(_, downloaded)| downloaded).sum();
 
         let overall = match total {
@@ -52,7 +61,9 @@ impl Progress {
             }
         };
         let overall = multi.add(overall);
-        overall.enable_steady_tick(Duration::from_millis(120));
+        if interactive {
+            overall.enable_steady_tick(Duration::from_millis(120));
+        }
 
         let mut chunks = Vec::new();
         if verbose {
@@ -68,7 +79,6 @@ impl Progress {
                 bar.set_prefix(format!("#{index}"));
                 bar.set_position(*downloaded);
                 let bar = multi.add(bar);
-                bar.enable_steady_tick(Duration::from_millis(250));
                 chunks.push(bar);
             }
         }
@@ -79,6 +89,7 @@ impl Progress {
                 overall,
                 chunks,
                 verbose,
+                interactive,
             })),
         }
     }
@@ -97,7 +108,11 @@ impl Progress {
     /// Print a line above the progress bars. No-op when quiet.
     pub fn log(&self, message: &str) {
         if let Some(inner) = &self.inner {
-            let _ = inner.multi.println(message);
+            if inner.interactive {
+                let _ = inner.multi.println(message);
+            } else {
+                eprintln!("{message}");
+            }
         }
     }
 

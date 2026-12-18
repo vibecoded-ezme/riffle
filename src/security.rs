@@ -56,21 +56,41 @@ pub fn redact_url_text(input: &str) -> String {
     if let Ok(url) = Url::parse(input) {
         return redacted_url(&url);
     }
-    let mut output = input.to_string();
-    if let Some(scheme_end) = output.find("://") {
+    // Fallback for strings that are not valid URLs: redact userinfo, path,
+    // query and fragment textually.
+    let (cut, suffix) = match (input.find('?'), input.find('#')) {
+        (Some(query), Some(fragment)) if query < fragment => (query, "?REDACTED"),
+        (Some(_), Some(fragment)) => (fragment, "#REDACTED"),
+        (Some(query), None) => (query, "?REDACTED"),
+        (None, Some(fragment)) => (fragment, "#REDACTED"),
+        (None, None) => (input.len(), ""),
+    };
+    let before = &input[..cut];
+    let mut output = String::new();
+    if let Some(scheme_end) = before.find("://") {
         let authority_start = scheme_end + 3;
-        if let Some(at) = output[authority_start..].find('@') {
-            let at = authority_start + at;
-            output.replace_range(authority_start..at, "REDACTED");
+        output.push_str(&before[..authority_start]);
+        let rest = &before[authority_start..];
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let authority_tail = match authority.rfind('@') {
+            Some(at) => {
+                output.push_str("REDACTED");
+                &authority[at..]
+            }
+            None => authority,
+        };
+        output.push_str(authority_tail);
+        let path = &rest[authority_end..];
+        if path.is_empty() || path == "/" {
+            output.push_str(path);
+        } else {
+            output.push_str("/REDACTED");
         }
+    } else {
+        output.push_str(before);
     }
-    if let Some(query) = output.find('?') {
-        output.truncate(query);
-        output.push_str("?REDACTED");
-    } else if let Some(fragment) = output.find('#') {
-        output.truncate(fragment);
-        output.push_str("#REDACTED");
-    }
+    output.push_str(suffix);
     output
 }
 
@@ -92,7 +112,7 @@ pub fn redacted_url(url: &Url) -> String {
 
 pub fn random_suffix() -> String {
     let mut bytes = [0u8; 16];
-    if getrandom::getrandom(&mut bytes).is_err() {
+    if getrandom::fill(&mut bytes).is_err() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -163,5 +183,11 @@ mod tests {
         let invalid = redact_url_text("http://user:pass@bad host?token=abc");
         assert!(!invalid.contains("pass"));
         assert!(!invalid.contains("abc"));
+        let multi = redact_url_text("http://user:p@ss@bad host/file?token=abc#frag");
+        assert!(!multi.contains("p@ss"));
+        assert!(!multi.contains("ss@bad"));
+        assert!(!multi.contains("abc"));
+        assert!(!multi.contains("frag"));
+        assert!(!multi.contains("file"));
     }
 }

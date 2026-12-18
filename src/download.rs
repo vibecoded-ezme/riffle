@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use same_file::Handle;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::sync::watch;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::config::Settings;
 use crate::progress::Progress;
@@ -44,7 +45,6 @@ pub struct Options {
     pub allow_private: bool,
 }
 
-#[derive(Clone)]
 struct Probe {
     total: Option<u64>,
     ranges: bool,
@@ -53,10 +53,11 @@ struct Probe {
     last_modified: Option<String>,
     filename: Option<String>,
     content_encoding: Option<String>,
+    initial_response: Option<reqwest::Response>,
 }
 
 enum ProbeAttempt {
-    Ready(Probe, Url),
+    Ready(Box<Probe>, Url),
     Retry {
         error: anyhow::Error,
         after: Option<Duration>,
@@ -88,6 +89,28 @@ impl std::fmt::Display for HttpPolicyError {
 impl std::error::Error for HttpPolicyError {}
 
 #[derive(Debug)]
+struct BlockedAddressError(String);
+
+impl std::fmt::Display for BlockedAddressError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BlockedAddressError {}
+
+fn is_blocked_address_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if error.is::<BlockedAddressError>() {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+#[derive(Debug)]
 struct ChecksumMismatch;
 
 impl std::fmt::Display for ChecksumMismatch {
@@ -98,8 +121,33 @@ impl std::fmt::Display for ChecksumMismatch {
 
 impl std::error::Error for ChecksumMismatch {}
 
+const SPACE_CHECK_INTERVAL: u64 = 64 * 1024 * 1024;
+
 fn policy_error(message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(HttpPolicyError(message.into()))
+}
+
+struct TempCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 struct OutputGuard {
@@ -160,6 +208,7 @@ fn open_output_file(path: &Path) -> Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
+        options.mode(0o600);
     }
     #[cfg(windows)]
     {
@@ -216,6 +265,59 @@ struct ChunkContext {
     content_encoding: Option<String>,
     if_range: Option<HeaderValue>,
     http: HttpContext,
+    space: Arc<SpaceMonitor>,
+}
+
+struct SpaceMonitor {
+    parent: PathBuf,
+    min_free_space: u64,
+    written: AtomicU64,
+    next_check: AtomicU64,
+}
+
+impl SpaceMonitor {
+    fn new(parent: PathBuf, min_free_space: u64) -> Self {
+        Self {
+            parent,
+            min_free_space,
+            written: AtomicU64::new(0),
+            next_check: AtomicU64::new(SPACE_CHECK_INTERVAL),
+        }
+    }
+
+    async fn record(&self, bytes: u64) -> Result<()> {
+        let total = self
+            .written
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        let mut next = self.next_check.load(Ordering::Relaxed);
+        let mut should_check = false;
+        loop {
+            if total < next {
+                break;
+            }
+            match self.next_check.compare_exchange_weak(
+                next,
+                next.saturating_add(SPACE_CHECK_INTERVAL),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    should_check = true;
+                    break;
+                }
+                Err(actual) => next = actual,
+            }
+        }
+        if should_check {
+            let parent = self.parent.clone();
+            let min_free_space = self.min_free_space;
+            tokio::task::spawn_blocking(move || ensure_free_space(&parent, bytes, min_free_space))
+                .await
+                .context("checking free space")??;
+        }
+        Ok(())
+    }
 }
 
 pub async fn download(
@@ -223,6 +325,48 @@ pub async fn download(
     target: Target,
     settings: Settings,
     options: Options,
+) -> Result<()> {
+    let limit = settings.max_download_secs;
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let timeout_tx = cancel_tx.clone();
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = cancel_tx.send(true);
+        }
+    });
+    let _signal_guard = AbortOnDrop(signal_task.abort_handle());
+    let mut inner = Box::pin(download_inner(url, target, settings, options, cancel_rx));
+    if limit == 0 {
+        return inner.await;
+    }
+    tokio::select! {
+        result = &mut inner => result,
+        _ = tokio::time::sleep(Duration::from_secs(limit)) => {
+            let _ = timeout_tx.send(true);
+            match inner.await {
+                Err(error) => {
+                    Err(error.context(format!("download timed out after {limit} seconds")))
+                }
+                Ok(()) => Ok(()),
+            }
+        }
+    }
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn download_inner(
+    url: Url,
+    target: Target,
+    settings: Settings,
+    options: Options,
+    cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let started = Instant::now();
     if !options.allow_private {
@@ -232,7 +376,7 @@ pub async fn download(
             }
         }
     }
-    let client = build_client(&settings, options.insecure)?;
+    let client = build_client(&settings, options.insecure, options.allow_private)?;
     let http = HttpContext {
         base_headers: Arc::new(build_base_headers(&settings)?),
         forced_version: match settings.http_version.as_str() {
@@ -242,13 +386,24 @@ pub async fn download(
         },
         allow_private: options.allow_private,
     };
+    let mut cancel_rx = cancel_rx;
     let mut options = options;
     let mut output: Option<PathBuf> = None;
     let mut restarted = false;
 
     loop {
-        let (probe, request_url) =
-            probe(&client, &url, &http, settings.max_retries, options.quiet).await?;
+        let probe_cancel = cancel_rx.clone();
+        let (mut probe, request_url) = tokio::select! {
+            result = probe(
+                &client,
+                &url,
+                &http,
+                settings.max_retries,
+                options.quiet,
+                &probe_cancel,
+            ) => result?,
+            _ = wait_cancel(&mut cancel_rx) => bail!("download interrupted"),
+        };
         if options.verbose && !options.quiet {
             println!("HTTP version: {:?}", probe.version);
         }
@@ -268,30 +423,44 @@ pub async fn download(
             }
         };
         let state_path = state::state_path_for(&output_path);
-        let resume_chunks = {
+        let resume_chunks: Option<Vec<Chunk>> = if probe.ranges {
             let url = url.clone();
             let output_path = output_path.clone();
             let state_path = state_path.clone();
-            let probe = probe.clone();
+            let total = probe.total;
+            let etag = probe.etag.clone();
+            let last_modified = probe.last_modified.clone();
+            let content_encoding = probe.content_encoding.clone();
             let options = options;
             tokio::task::spawn_blocking(move || {
                 load_resume_chunks(
                     &url,
                     &output_path,
                     &state_path,
-                    probe.total,
-                    &probe,
+                    total,
+                    etag.as_deref(),
+                    last_modified.as_deref(),
+                    content_encoding.as_deref(),
                     &options,
                 )
             })
             .await
             .context("checking resume state")?
+        } else {
+            None
         };
         if let Some(total) = probe.total {
             check_size_limit(total, &output_path, &settings)?;
             if resume_chunks.is_none() {
-                check_free_space(total, &output_path, &settings)?;
+                let needed = if probe.content_encoding.is_some() {
+                    total.saturating_add(compressed_peak_reserve(total, &settings))
+                } else {
+                    total
+                };
+                check_free_space_async(needed, &output_path, &settings).await?;
             }
+        } else {
+            check_free_space_async(0, &output_path, &settings).await?;
         }
         let guard = {
             let output_path = output_path.clone();
@@ -314,6 +483,8 @@ pub async fn download(
                 bail!("server returned a zero-length compressed response");
             }
             guard.set_len(0)?;
+            guard.sync_all()?;
+            state::sync_parent(&output_path);
             let _ = tokio::fs::remove_file(&state_path).await;
             if !options.quiet {
                 println!("Saved {} (empty file)", output_path.display());
@@ -336,21 +507,28 @@ pub async fn download(
                     &guard,
                     resume_chunks,
                     &http,
+                    &cancel_rx,
                 )
                 .await
             }
             _ => {
                 let _ = tokio::fs::remove_file(&state_path).await;
+                let encoding = probe.content_encoding.clone();
+                let initial_response = probe.initial_response.take();
                 single_download(
                     &client,
                     &request_url,
                     &output_path,
                     probe.total,
-                    probe.content_encoding.as_deref(),
+                    encoding.as_deref(),
+                    probe.etag.as_deref(),
+                    probe.last_modified.as_deref(),
                     &settings,
                     &options,
                     &guard,
                     &http,
+                    initial_response,
+                    &cancel_rx,
                 )
                 .await
             }
@@ -369,11 +547,13 @@ pub async fn download(
                     }
                     if let Err(error) = decompress_file(
                         &output_path,
+                        &state_path,
                         encoding,
                         guard.try_clone()?,
                         &settings,
                         options.quiet,
                         options.expected_sha256,
+                        &cancel_rx,
                     )
                     .await
                     {
@@ -392,11 +572,18 @@ pub async fn download(
                             );
                         }
                     }
-                    final_guard = Some(OutputGuard::open(&output_path, true, false)?);
+                    let reopen = output_path.clone();
+                    final_guard = Some(
+                        tokio::task::spawn_blocking(move || {
+                            OutputGuard::open(&reopen, true, false)
+                        })
+                        .await
+                        .context("reopening decoded output")??,
+                    );
                 } else {
                     guard.sync_all()?;
                     if let Some(expected) = options.expected_sha256 {
-                        let actual = sha256_file_handle(guard.try_clone()?).await?;
+                        let actual = sha256_file_handle(guard.try_clone()?, &cancel_rx).await?;
                         if actual != expected {
                             drop(guard);
                             let _ = std::fs::remove_file(&output_path);
@@ -436,9 +623,11 @@ pub async fn download(
         }
     }
 
-    let output = output.expect("output path is set before downloading");
+    let Some(output) = output else {
+        bail!("internal error: output path was not resolved");
+    };
     if !options.quiet {
-        match std::fs::metadata(&output) {
+        match tokio::fs::metadata(&output).await {
             Ok(metadata) => println!(
                 "Saved {} ({}) in {:.1}s",
                 output.display(),
@@ -455,12 +644,15 @@ pub async fn download(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_resume_chunks(
     url: &Url,
     output: &Path,
     state_path: &Path,
     total: Option<u64>,
-    probe: &Probe,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    content_encoding: Option<&str>,
     options: &Options,
 ) -> Option<Vec<Chunk>> {
     let total = total?;
@@ -471,13 +663,8 @@ fn load_resume_chunks(
         return None;
     }
     let saved = state::load_state(state_path)?;
-    let compatible = saved.is_compatible(
-        url.as_str(),
-        total,
-        probe.etag.as_deref(),
-        probe.last_modified.as_deref(),
-        probe.content_encoding.as_deref(),
-    );
+    let compatible =
+        saved.is_compatible(url.as_str(), total, etag, last_modified, content_encoding);
     (compatible && saved.chunks_valid(total)).then(|| saved.to_chunks())
 }
 
@@ -493,50 +680,123 @@ fn check_size_limit(total: u64, output: &Path, settings: &Settings) -> Result<()
     Ok(())
 }
 
-fn check_free_space(total: u64, output: &Path, settings: &Settings) -> Result<()> {
-    let parent = output
+fn compressed_peak_reserve(total: u64, settings: &Settings) -> u64 {
+    let mut decoded_bound = if settings.max_decompression_ratio > 0 {
+        total.saturating_mul(settings.max_decompression_ratio)
+    } else {
+        u64::MAX
+    };
+    if settings.max_file_size > 0 {
+        decoded_bound = decoded_bound.min(settings.max_file_size);
+    }
+    // The decoded temp file lives next to the encoded file, so peak usage is
+    // encoded + decoded. Reserve at least one encoded-sized decoded copy up
+    // front; larger (compressible) streams are checked again as they decode.
+    decoded_bound.min(total)
+}
+
+fn output_parent(output: &Path) -> &Path {
+    output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn ensure_free_space(parent: &Path, extra: u64, min_free_space: u64) -> Result<()> {
     let available = fs4::available_space(parent)
         .with_context(|| format!("checking free space in {}", parent.display()))?;
-    if total.saturating_add(settings.min_free_space) > available {
+    let needed = extra.saturating_add(min_free_space);
+    if needed > available {
         bail!(
-            "not enough free space for {} (need {}, available {})",
-            output.display(),
-            HumanBytes(total.saturating_add(settings.min_free_space)),
+            "not enough free space in {} (need {}, available {})",
+            parent.display(),
+            HumanBytes(needed),
             HumanBytes(available)
         );
     }
     Ok(())
 }
 
+fn ensure_min_free_space(parent: &Path, min_free_space: u64) -> Result<()> {
+    ensure_free_space(parent, 0, min_free_space)
+}
+
+fn check_free_space(total: u64, output: &Path, settings: &Settings) -> Result<()> {
+    let parent = output_parent(output);
+    let available = fs4::available_space(parent)
+        .with_context(|| format!("checking free space in {}", parent.display()))?;
+    let needed = total.saturating_add(settings.min_free_space);
+    if needed > available {
+        bail!(
+            "not enough free space for {} (need {}, available {})",
+            output.display(),
+            HumanBytes(needed),
+            HumanBytes(available)
+        );
+    }
+    Ok(())
+}
+
+async fn check_free_space_async(total: u64, output: &Path, settings: &Settings) -> Result<()> {
+    let output = output.to_path_buf();
+    let settings = settings.clone();
+    tokio::task::spawn_blocking(move || check_free_space(total, &output, &settings))
+        .await
+        .context("checking free space")?
+}
+
+async fn check_write_space_async(parent: PathBuf, extra: u64, min_free_space: u64) -> Result<()> {
+    tokio::task::spawn_blocking(move || ensure_free_space(&parent, extra, min_free_space))
+        .await
+        .context("checking free space")?
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn decompress_file(
     path: &Path,
+    state_path: &Path,
     encoding: &str,
     input: File,
     settings: &Settings,
     quiet: bool,
     expected_sha256: Option<[u8; 32]>,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<()> {
     let path = path.to_path_buf();
+    let state_path = state_path.to_path_buf();
     let encoding = encoding.to_string();
     let settings = settings.clone();
+    let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
-        decompress_blocking(&path, &encoding, input, &settings, quiet, expected_sha256)
+        decompress_blocking(
+            &path,
+            &state_path,
+            &encoding,
+            input,
+            &settings,
+            quiet,
+            expected_sha256,
+            &cancel,
+        )
     })
     .await
     .context("decompression task failed")?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decompress_blocking(
     path: &Path,
+    state_path: &Path,
     encoding: &str,
     mut input: File,
     settings: &Settings,
     quiet: bool,
     expected_sha256: Option<[u8; 32]>,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<()> {
+    if *cancel.borrow() {
+        bail!("download interrupted");
+    }
     input
         .seek(SeekFrom::Start(0))
         .with_context(|| format!("rewinding encoded file {}", path.display()))?;
@@ -544,58 +804,105 @@ fn decompress_blocking(
         .metadata()
         .with_context(|| format!("statting encoded file {}", path.display()))?
         .len();
+    if encoded_size == 0 {
+        bail!("server returned a zero-length compressed response");
+    }
     let permissions = input.metadata().ok().map(|metadata| metadata.permissions());
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let target_identity = Handle::from_file(
+        input
+            .try_clone()
+            .with_context(|| format!("identifying {}", path.display()))?,
+    )
+    .with_context(|| format!("identifying {}", path.display()))?;
+    let parent = output_parent(path);
+    ensure_free_space(parent, encoded_size, settings.min_free_space)?;
     let tmp = parent.join(format!(
         ".riffle-decoded.{}.{}.tmp",
         std::process::id(),
         crate::security::random_suffix()
     ));
-    let mut output = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
+    let mut cleanup = TempCleanup::new(tmp.clone());
+    let mut temp_options = OpenOptions::new();
+    temp_options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        temp_options.mode(0o600);
+    }
+    let mut output = temp_options
         .open(&tmp)
         .with_context(|| format!("creating {}", tmp.display()))?;
-    if let Some(permissions) = permissions {
-        let _ = output.set_permissions(permissions);
-    }
 
-    let result = decompress_stream(
-        input,
-        &mut output,
-        encoding,
-        parent,
-        settings,
-        quiet,
-        encoded_size,
-        expected_sha256,
-    )
-    .with_context(|| format!("decompressing {encoding} stream"));
-    let actual = match result {
-        Ok(actual) => actual,
-        Err(error) => {
-            drop(output);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(error);
+    let mut deflate_zlib = if encoding == "deflate" {
+        Some(detect_zlib_header(&mut input)?)
+    } else {
+        None
+    };
+    let mut retried_deflate = false;
+    let actual = loop {
+        if *cancel.borrow() {
+            bail!("download interrupted");
+        }
+        input
+            .seek(SeekFrom::Start(0))
+            .with_context(|| format!("rewinding encoded file {}", path.display()))?;
+        output
+            .set_len(0)
+            .with_context(|| format!("truncating {}", tmp.display()))?;
+        output
+            .seek(SeekFrom::Start(0))
+            .with_context(|| format!("rewinding {}", tmp.display()))?;
+        let handle = input
+            .try_clone()
+            .with_context(|| format!("duplicating encoded file {}", path.display()))?;
+        let result = decompress_stream(
+            handle,
+            &mut output,
+            encoding,
+            parent,
+            settings,
+            quiet,
+            encoded_size,
+            expected_sha256,
+            deflate_zlib,
+            cancel,
+        )
+        .with_context(|| format!("decompressing {encoding} stream"));
+        match result {
+            Ok(actual) => break Ok(actual),
+            Err(error) => {
+                if *cancel.borrow() {
+                    break Err(error);
+                }
+                if encoding == "deflate" && !retried_deflate {
+                    retried_deflate = true;
+                    deflate_zlib = Some(!deflate_zlib.unwrap_or(false));
+                    continue;
+                }
+                break Err(error);
+            }
         }
     };
+    let actual = actual?;
+    if *cancel.borrow() {
+        bail!("download interrupted");
+    }
     output
         .flush()
         .with_context(|| format!("flushing {}", tmp.display()))?;
     if let (Some(expected), Some(actual)) = (expected_sha256, actual) {
         if actual != expected {
-            drop(output);
-            let _ = std::fs::remove_file(&tmp);
             return Err(anyhow::Error::new(ChecksumMismatch).context(format!(
                 "SHA-256 mismatch: expected {}, got {}",
                 crate::security::sha256_hex(&expected),
                 crate::security::sha256_hex(&actual)
             )));
         }
+    }
+    if let Some(permissions) = permissions {
+        output
+            .set_permissions(permissions)
+            .with_context(|| format!("setting permissions on {}", tmp.display()))?;
     }
     output
         .sync_all()
@@ -610,16 +917,62 @@ fn decompress_blocking(
     let current =
         Handle::from_path(&tmp).with_context(|| format!("re-identifying {}", tmp.display()))?;
     if current != tmp_identity {
-        let _ = std::fs::remove_file(&tmp);
         bail!("temporary decoded file {} was replaced", tmp.display());
     }
-    state::replace_file(&tmp, path).with_context(|| {
-        format!(
-            "replacing {} with decoded {}",
-            path.display(),
-            tmp.display()
-        )
-    })?;
+    match Handle::from_path(path) {
+        Ok(current_target) if current_target == target_identity => {}
+        Ok(_) => {
+            bail!(
+                "output path {} was replaced while decompressing",
+                path.display()
+            );
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("re-identifying {}", path.display()));
+        }
+    }
+    if *cancel.borrow() {
+        bail!("download interrupted");
+    }
+    // Move the resume state aside while replacing the encoded file. This keeps
+    // a failed replace resumable, while a successful replace cannot leave a
+    // decoded file next to stale resume state.
+    let mut state_backup = state_path.as_os_str().to_os_string();
+    state_backup.push(format!(
+        ".riffle-old.{}.{}",
+        std::process::id(),
+        crate::security::random_suffix()
+    ));
+    let state_backup = PathBuf::from(state_backup);
+    let state_moved = match std::fs::rename(state_path, &state_backup) {
+        Ok(()) => Some(state_backup),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("moving resume state {} aside", state_path.display()));
+        }
+    };
+    if state_moved.is_some() {
+        state::sync_parent(state_path);
+    }
+    if let Err(error) = state::replace_file(&tmp, path) {
+        if let Some(backup) = &state_moved {
+            let _ = std::fs::rename(backup, state_path);
+            state::sync_parent(state_path);
+        }
+        return Err(error).with_context(|| {
+            format!(
+                "replacing {} with decoded {}",
+                path.display(),
+                tmp.display()
+            )
+        });
+    }
+    cleanup.disarm();
+    if let Some(backup) = state_moved {
+        let _ = std::fs::remove_file(&backup);
+        state::sync_parent(&backup);
+    }
     state::sync_parent(path);
     Ok(())
 }
@@ -634,17 +987,25 @@ fn decompress_stream(
     quiet: bool,
     encoded_size: u64,
     expected_sha256: Option<[u8; 32]>,
+    deflate_zlib: Option<bool>,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<Option<[u8; 32]>> {
-    let mut reader = decoder_for(input, encoding)?;
+    let mut reader = decoder_for(input, encoding, deflate_zlib)?;
     let progress = Progress::new(None, &[], false, quiet);
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut hasher = expected_sha256.map(|_| Sha256::new());
     let mut written = 0u64;
-    let mut next_space_check = 64 * 1024 * 1024u64;
+    ensure_min_free_space(parent, settings.min_free_space)?;
     loop {
+        if *cancel.borrow() {
+            bail!("download interrupted");
+        }
         let read = reader.read(&mut buffer).context("decompressing response")?;
         if read == 0 {
             break;
+        }
+        if *cancel.borrow() {
+            bail!("download interrupted");
         }
         let next = written.saturating_add(read as u64);
         if settings.max_file_size > 0 && next > settings.max_file_size {
@@ -653,7 +1014,7 @@ fn decompress_stream(
                 HumanBytes(settings.max_file_size)
             );
         }
-        if settings.max_decompression_ratio > 0 && encoded_size > 0 {
+        if settings.max_decompression_ratio > 0 {
             let ratio_limit = encoded_size.saturating_mul(settings.max_decompression_ratio);
             if next > ratio_limit {
                 bail!(
@@ -664,18 +1025,7 @@ fn decompress_stream(
                 );
             }
         }
-        if next >= next_space_check {
-            let available = fs4::available_space(parent)
-                .with_context(|| format!("checking free space in {}", parent.display()))?;
-            if next.saturating_add(settings.min_free_space) > available {
-                bail!(
-                    "not enough free space for decompressed file (need {}, available {})",
-                    HumanBytes(next.saturating_add(settings.min_free_space)),
-                    HumanBytes(available)
-                );
-            }
-            next_space_check = next.saturating_add(64 * 1024 * 1024);
-        }
+        ensure_free_space(parent, read as u64, settings.min_free_space)?;
         output
             .write_all(&buffer[..read])
             .context("writing decompressed output")?;
@@ -689,19 +1039,23 @@ fn decompress_stream(
     Ok(hasher.map(|hasher| hasher.finalize().into()))
 }
 
-fn decoder_for(mut input: File, encoding: &str) -> Result<Box<dyn Read>> {
+fn detect_zlib_header(input: &mut File) -> Result<bool> {
+    let mut header = [0u8; 2];
+    let read = input.read(&mut header).context("reading deflate header")?;
+    input
+        .seek(SeekFrom::Start(0))
+        .context("rewinding deflate stream")?;
+    Ok(read == 2
+        && (header[0] & 0x0f) == 8
+        && (header[0] >> 4) <= 7
+        && (((u16::from(header[0]) << 8) | u16::from(header[1])) % 31 == 0))
+}
+
+fn decoder_for(input: File, encoding: &str, deflate_zlib: Option<bool>) -> Result<Box<dyn Read>> {
     match encoding {
         "gzip" => Ok(Box::new(MultiGzDecoder::new(input))),
         "deflate" => {
-            let mut header = [0u8; 2];
-            let read = input.read(&mut header).context("reading deflate header")?;
-            input
-                .seek(SeekFrom::Start(0))
-                .context("rewinding deflate stream")?;
-            let is_zlib = read == 2
-                && (header[0] & 0x0f) == 8
-                && (((u16::from(header[0]) << 8) | u16::from(header[1])) % 31 == 0);
-            if is_zlib {
+            if deflate_zlib.unwrap_or(false) {
                 Ok(Box::new(ZlibDecoder::new(input)))
             } else {
                 Ok(Box::new(DeflateDecoder::new(input)))
@@ -715,19 +1069,23 @@ fn decoder_for(mut input: File, encoding: &str) -> Result<Box<dyn Read>> {
     }
 }
 
-async fn sha256_file_handle(file: File) -> Result<[u8; 32]> {
-    tokio::task::spawn_blocking(move || sha256_handle_blocking(file))
+async fn sha256_file_handle(file: File, cancel: &watch::Receiver<bool>) -> Result<[u8; 32]> {
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || sha256_handle_blocking(file, &cancel))
         .await
         .context("SHA-256 task failed")?
 }
 
-fn sha256_handle_blocking(file: File) -> Result<[u8; 32]> {
+fn sha256_handle_blocking(file: File, cancel: &watch::Receiver<bool>) -> Result<[u8; 32]> {
     let mut file = file;
     file.seek(SeekFrom::Start(0))
         .context("rewinding file for hashing")?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
+        if *cancel.borrow() {
+            bail!("download interrupted");
+        }
         let read = file.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -737,11 +1095,42 @@ fn sha256_handle_blocking(file: File) -> Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-fn build_client(settings: &Settings, insecure: bool) -> Result<Client> {
+struct FilteredResolver {
+    allow_private: bool,
+}
+
+impl reqwest::dns::Resolve for FilteredResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_private = self.allow_private;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let lookup_host = host.clone();
+            let addresses = tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs;
+                (lookup_host.as_str(), 0u16).to_socket_addrs()
+            })
+            .await
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
+            let filtered: Vec<std::net::SocketAddr> = addresses
+                .filter(|address| allow_private || !is_private_ip(address.ip()))
+                .collect();
+            if filtered.is_empty() {
+                return Err(Box::new(BlockedAddressError(format!(
+                    "host {host} resolved only to blocked private or loopback addresses (use --allow-private)"
+                ))) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(filtered.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn build_client(settings: &Settings, insecure: bool, allow_private: bool) -> Result<Client> {
     let mut builder = Client::builder()
         .connect_timeout(settings.connect_timeout)
         .read_timeout(settings.read_timeout)
         .redirect(reqwest::redirect::Policy::none());
+    builder = builder.dns_resolver(Arc::new(FilteredResolver { allow_private }));
     builder = match settings.http_version.as_str() {
         "auto" => builder,
         "1.1" => builder.http1_only(),
@@ -822,11 +1211,19 @@ async fn send_with_redirects(
         if let Some(version) = http.forced_version {
             request = request.version(version);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| error.without_url())
-            .with_context(|| format!("requesting {}", redacted_url(&current)))?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) if is_blocked_address_error(&error) => {
+                return Err(policy_error(format!(
+                    "refusing to connect to {}: host resolved only to private or loopback addresses (use --allow-private)",
+                    redacted_url(&current)
+                )));
+            }
+            Err(error) => {
+                return Err(error.without_url())
+                    .with_context(|| format!("requesting {}", redacted_url(&current)));
+            }
+        };
 
         let status = response.status();
         let is_redirect = matches!(
@@ -886,7 +1283,7 @@ async fn send_with_redirects(
                 }
             }
         }
-        if origin(&current) != origin(&next) {
+        if !same_origin(&current, &next) {
             strip_sensitive_headers(&mut headers);
         }
         current = next;
@@ -894,12 +1291,15 @@ async fn send_with_redirects(
     }
 }
 
-fn origin(url: &Url) -> (String, Option<String>, Option<u16>) {
-    (
-        url.scheme().to_string(),
-        url.host_str().map(str::to_string),
-        url.port_or_known_default(),
-    )
+fn same_origin(left: &Url, right: &Url) -> bool {
+    let host_matches = match (left.host_str(), right.host_str()) {
+        (Some(left_host), Some(right_host)) => left_host.eq_ignore_ascii_case(right_host),
+        (None, None) => true,
+        _ => false,
+    };
+    left.scheme() == right.scheme()
+        && host_matches
+        && left.port_or_known_default() == right.port_or_known_default()
 }
 
 fn strip_sensitive_headers(headers: &mut HeaderMap) {
@@ -928,20 +1328,95 @@ fn is_private_ip(address: IpAddr) -> bool {
             address.is_private()
                 || address.is_loopback()
                 || address.is_link_local()
+                || address.is_multicast()
                 || address.is_broadcast()
                 || address.is_unspecified()
                 || octets[0] == 0
+                || octets[0] >= 240
                 || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
         }
         IpAddr::V6(address) => {
             if let Some(mapped) = address.to_ipv4_mapped() {
                 return is_private_ip(IpAddr::V4(mapped));
             }
             let segments = address.segments();
+            // 6to4 (2002::/16) embeds an IPv4 address in segments 1 and 2.
+            if segments[0] == 0x2002 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segments[1] >> 8) as u8,
+                    segments[1] as u8,
+                    (segments[2] >> 8) as u8,
+                    segments[2] as u8,
+                );
+                if is_private_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            // NAT64 well-known prefix (64:ff9b::/96) embeds an IPv4 address.
+            if segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && segments[2] == 0
+                && segments[3] == 0
+                && segments[4] == 0
+                && segments[5] == 0
+            {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segments[6] >> 8) as u8,
+                    segments[6] as u8,
+                    (segments[7] >> 8) as u8,
+                    segments[7] as u8,
+                );
+                if is_private_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            // NAT64 local-use prefix (64:ff9b:1::/48) uses the RFC 6052 /48
+            // embedding: the upper 16 bits are in segment 3, the lower 16
+            // bits are split across the low byte of segment 4 and the high
+            // byte of segment 5.
+            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+                let upper = segments[3];
+                let lower = ((segments[4] & 0x00ff) << 8) | (segments[5] >> 8);
+                let embedded = std::net::Ipv4Addr::new(
+                    (upper >> 8) as u8,
+                    upper as u8,
+                    (lower >> 8) as u8,
+                    lower as u8,
+                );
+                if is_private_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            // Teredo (2001:0000::/32): the server IPv4 is in segments 2-3 and
+            // the client IPv4 is stored bitwise-inverted in segments 6-7.
+            if segments[0] == 0x2001 && segments[1] == 0x0000 {
+                let server = std::net::Ipv4Addr::new(
+                    (segments[2] >> 8) as u8,
+                    segments[2] as u8,
+                    (segments[3] >> 8) as u8,
+                    segments[3] as u8,
+                );
+                if is_private_ip(IpAddr::V4(server)) {
+                    return true;
+                }
+                let client = std::net::Ipv4Addr::new(
+                    (!(segments[6] >> 8)) as u8,
+                    (!segments[6]) as u8,
+                    (!(segments[7] >> 8)) as u8,
+                    (!segments[7]) as u8,
+                );
+                if is_private_ip(IpAddr::V4(client)) {
+                    return true;
+                }
+            }
             address.is_loopback()
                 || address.is_unspecified()
+                || address.is_multicast()
                 || (segments[0] & 0xfe00) == 0xfc00
                 || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xffc0) == 0xfec0
         }
     }
 }
@@ -952,11 +1427,13 @@ async fn probe(
     http: &HttpContext,
     max_retries: u32,
     quiet: bool,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<(Probe, Url)> {
     let mut attempt = 0u32;
+    let mut cancel = cancel.clone();
     loop {
         match probe_once(client, url, http).await? {
-            ProbeAttempt::Ready(probe, url) => return Ok((probe, url)),
+            ProbeAttempt::Ready(probe, url) => return Ok((*probe, url)),
             ProbeAttempt::Retry { error, after } => {
                 attempt += 1;
                 if attempt > max_retries {
@@ -966,7 +1443,11 @@ async fn probe(
                 if !quiet {
                     eprintln!("note: probe attempt {attempt} failed: {error:#}; retrying");
                 }
-                tokio::time::sleep(after.unwrap_or_else(|| retry_delay(attempt))).await;
+                if !sleep_cancellable(after.unwrap_or_else(|| retry_delay(attempt)), &mut cancel)
+                    .await
+                {
+                    bail!("download interrupted");
+                }
             }
         }
     }
@@ -1000,7 +1481,7 @@ async fn probe_once(client: &Client, url: &Url, http: &HttpContext) -> Result<Pr
                 if range.start == 0 && range.end == 0 && range.total != Some(0) {
                     discard_response(response).await;
                     return Ok(ProbeAttempt::Ready(
-                        Probe {
+                        Box::new(Probe {
                             total: range.total,
                             ranges: true,
                             version,
@@ -1008,7 +1489,8 @@ async fn probe_once(client: &Client, url: &Url, http: &HttpContext) -> Result<Pr
                             last_modified,
                             filename,
                             content_encoding,
-                        },
+                            initial_response: None,
+                        }),
                         request_url.clone(),
                     ));
                 }
@@ -1018,7 +1500,7 @@ async fn probe_once(client: &Client, url: &Url, http: &HttpContext) -> Result<Pr
         // normal full-body GET instead.
         discard_response(response).await;
         return Ok(ProbeAttempt::Ready(
-            Probe {
+            Box::new(Probe {
                 total: None,
                 ranges: false,
                 version,
@@ -1026,7 +1508,8 @@ async fn probe_once(client: &Client, url: &Url, http: &HttpContext) -> Result<Pr
                 last_modified,
                 filename,
                 content_encoding,
-            },
+                initial_response: None,
+            }),
             request_url.clone(),
         ));
     }
@@ -1039,7 +1522,7 @@ async fn probe_once(client: &Client, url: &Url, http: &HttpContext) -> Result<Pr
         if total == Some(0) {
             discard_response(response).await;
             return Ok(ProbeAttempt::Ready(
-                Probe {
+                Box::new(Probe {
                     total,
                     ranges: true,
                     version,
@@ -1047,7 +1530,8 @@ async fn probe_once(client: &Client, url: &Url, http: &HttpContext) -> Result<Pr
                     last_modified,
                     filename,
                     content_encoding,
-                },
+                    initial_response: None,
+                }),
                 request_url.clone(),
             ));
         }
@@ -1062,9 +1546,8 @@ async fn probe_once(client: &Client, url: &Url, http: &HttpContext) -> Result<Pr
         let total = response
             .content_length()
             .or_else(|| header_string(&headers, "content-length").and_then(|v| v.parse().ok()));
-        discard_response(response).await;
         return Ok(ProbeAttempt::Ready(
-            Probe {
+            Box::new(Probe {
                 total,
                 ranges: false,
                 version,
@@ -1072,7 +1555,8 @@ async fn probe_once(client: &Client, url: &Url, http: &HttpContext) -> Result<Pr
                 last_modified,
                 filename,
                 content_encoding,
-            },
+                initial_response: Some(response),
+            }),
             request_url.clone(),
         ));
     }
@@ -1108,8 +1592,9 @@ async fn parallel_download(
     guard: &OutputGuard,
     resume_chunks: Option<Vec<Chunk>>,
     http: &HttpContext,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<()> {
-    let (chunks, resumed) = prepare_chunks(state_path, total, settings, resume_chunks)?;
+    let (chunks, resumed) = prepare_chunks(state_path, total, settings, resume_chunks).await?;
     let chunks = Arc::new(chunks);
     let stats: Vec<(u64, u64)> = chunks
         .iter()
@@ -1164,18 +1649,24 @@ async fn parallel_download(
     let saver_task = {
         let saver = saver.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_saved: Option<Vec<u64>> = None;
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        let saver = saver.clone();
-                        match tokio::task::spawn_blocking(move || saver.save()).await {
-                            Ok(Err(error)) => {
-                                eprintln!("warning: failed to save resume state: {error:#}");
+                        let current = saver.progress_counts();
+                        if last_saved.as_ref() != Some(&current) {
+                            let saver = saver.clone();
+                            match tokio::task::spawn_blocking(move || saver.save()).await {
+                                Ok(Ok(())) => last_saved = Some(current),
+                                Ok(Err(error)) => {
+                                    eprintln!("warning: failed to save resume state: {error:#}");
+                                }
+                                Err(error) => {
+                                    eprintln!("warning: resume state task failed: {error}");
+                                }
                             }
-                            Err(error) => eprintln!("warning: resume state task failed: {error}"),
-                            Ok(Ok(())) => {}
                         }
                     }
                     changed = stop_rx.changed() => {
@@ -1201,6 +1692,10 @@ async fn parallel_download(
             "note: server supplied no usable ETag or Last-Modified; a mid-download change cannot be detected"
         );
     }
+    let space = Arc::new(SpaceMonitor::new(
+        output_parent(output).to_path_buf(),
+        settings.min_free_space,
+    ));
     let context = ChunkContext {
         total,
         etag: probe.etag.clone(),
@@ -1208,9 +1703,11 @@ async fn parallel_download(
         content_encoding: probe.content_encoding.clone(),
         if_range,
         http: http.clone(),
+        space,
     };
     let identity =
         Arc::new(Handle::from_file(guard.try_clone()?).context("identifying output file")?);
+    let mut cancel_rx = cancel.clone();
     let mut tasks = tokio::task::JoinSet::new();
     for index in 0..chunks.len() {
         if chunks[index].downloaded.load(Ordering::Relaxed) >= chunks[index].len() {
@@ -1224,6 +1721,7 @@ async fn parallel_download(
         let chunks = chunks.clone();
         let context = context.clone();
         let identity = identity.clone();
+        let chunk_cancel = cancel_rx.clone();
         tasks.spawn(async move {
             download_chunk(
                 &client,
@@ -1235,44 +1733,63 @@ async fn parallel_download(
                 &identity,
                 &settings,
                 &progress,
+                chunk_cancel,
             )
             .await
         });
     }
 
     let mut first_error = None;
-    while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-                tasks.abort_all();
+    let mut interrupted = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_cancel(&mut cancel_rx) => {
+                interrupted = true;
+                break;
             }
-            Err(error) => {
-                if error.is_cancelled() {
-                    continue;
+            joined = tasks.join_next() => {
+                let Some(joined) = joined else {
+                    break;
+                };
+                match joined {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                        tasks.abort_all();
+                    }
+                    Err(error) => {
+                        if error.is_cancelled() {
+                            continue;
+                        }
+                        if first_error.is_none() {
+                            first_error = Some(anyhow!("download task failed: {error}"));
+                        }
+                        tasks.abort_all();
+                    }
                 }
-                if first_error.is_none() {
-                    first_error = Some(anyhow!("download task failed: {error}"));
-                }
-                tasks.abort_all();
             }
         }
     }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
 
     let _ = stop_tx.send(true);
     let _ = saver_task.await;
     progress.finish();
 
+    if interrupted {
+        bail!("download interrupted");
+    }
     if let Some(error) = first_error {
         return Err(error);
     }
     Ok(())
 }
 
-fn prepare_chunks(
+async fn prepare_chunks(
     state_path: &Path,
     total: u64,
     settings: &Settings,
@@ -1282,7 +1799,7 @@ fn prepare_chunks(
         return Ok((chunks, true));
     }
 
-    let _ = std::fs::remove_file(state_path);
+    let _ = tokio::fs::remove_file(state_path).await;
     let chunk_count = effective_chunks(total, settings);
     let chunks = split_chunks(total, chunk_count);
     Ok((chunks, false))
@@ -1302,7 +1819,10 @@ fn effective_chunks(total: u64, settings: &Settings) -> usize {
 }
 
 fn split_chunks(total: u64, count: usize) -> Vec<Chunk> {
-    let count = (count.max(1) as u64).min(total.max(1));
+    if total == 0 {
+        return Vec::new();
+    }
+    let count = (count.max(1) as u64).min(total);
     let base = total / count;
     let remainder = total % count;
     let mut chunks = Vec::with_capacity(count as usize);
@@ -1316,6 +1836,37 @@ fn split_chunks(total: u64, count: usize) -> Vec<Chunk> {
     chunks
 }
 
+fn chunk_buffer_capacity(connections: usize) -> usize {
+    if connections <= 16 {
+        1024 * 1024
+    } else if connections <= 64 {
+        256 * 1024
+    } else {
+        64 * 1024
+    }
+}
+
+async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
+        }
+    }
+}
+
+async fn sleep_cancellable(duration: Duration, cancel: &mut watch::Receiver<bool>) -> bool {
+    if *cancel.borrow() {
+        return false;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => true,
+        _ = wait_cancel(cancel) => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_chunk(
     client: &Client,
@@ -1327,11 +1878,17 @@ async fn download_chunk(
     identity: &Arc<Handle>,
     settings: &Settings,
     progress: &Progress,
+    mut cancel: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut position = chunk.start + chunk.downloaded.load(Ordering::Relaxed);
     let end = chunk.end;
-    let std_file = tokio::fs::OpenOptions::new()
-        .write(true)
+    let mut open_options = tokio::fs::OpenOptions::new();
+    open_options.write(true);
+    #[cfg(unix)]
+    {
+        open_options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let std_file = open_options
         .open(path)
         .await
         .with_context(|| format!("opening {} for chunk {index}", path.display()))?
@@ -1349,22 +1906,31 @@ async fn download_chunk(
             path.display()
         );
     }
-    let mut file = BufWriter::with_capacity(1024 * 1024, tokio::fs::File::from_std(std_file));
+    let mut file = tokio::fs::File::from_std(std_file);
+    let buffer_capacity = chunk_buffer_capacity(settings.connections);
+    let mut buffer: Vec<u8> = Vec::with_capacity(buffer_capacity);
     let mut attempt = 0u32;
 
     while position <= end {
+        if *cancel.borrow() {
+            bail!("download interrupted");
+        }
         let range = format!("bytes={position}-{end}");
         let pinned_encoding = context.content_encoding.as_deref().unwrap_or("identity");
-        let (response, _request_url) = match send_with_redirects(
-            client,
-            url,
-            &context.http,
-            Some(&range),
-            context.if_range.as_ref(),
-            Some(pinned_encoding),
-        )
-        .await
-        {
+        let mut request_cancel = cancel.clone();
+        let response_result = tokio::select! {
+            biased;
+            _ = wait_cancel(&mut request_cancel) => bail!("download interrupted"),
+            result = send_with_redirects(
+                client,
+                url,
+                &context.http,
+                Some(&range),
+                context.if_range.as_ref(),
+                Some(pinned_encoding),
+            ) => result,
+        };
+        let (response, _request_url) = match response_result {
             Ok(response) => response,
             Err(error) if error.is::<HttpPolicyError>() => return Err(error),
             Err(error) => {
@@ -1379,7 +1945,9 @@ async fn download_chunk(
                     "chunk {index}: {error:#}; retrying ({attempt}/{})",
                     settings.max_retries
                 ));
-                tokio::time::sleep(retry_delay(attempt)).await;
+                if !sleep_cancellable(retry_delay(attempt), &mut cancel).await {
+                    bail!("download interrupted");
+                }
                 continue;
             }
         };
@@ -1407,7 +1975,10 @@ async fn download_chunk(
                 settings.max_retries
             ));
             discard_response(response).await;
-            tokio::time::sleep(after.unwrap_or_else(|| retry_delay(attempt))).await;
+            if !sleep_cancellable(after.unwrap_or_else(|| retry_delay(attempt)), &mut cancel).await
+            {
+                bail!("download interrupted");
+            }
             continue;
         }
         if status != StatusCode::PARTIAL_CONTENT {
@@ -1416,26 +1987,43 @@ async fn download_chunk(
         }
 
         let declared_end = validate_partial_response(&response, position, end, context)?;
-        file.flush().await?;
-        file.get_mut()
-            .seek(tokio::io::SeekFrom::Start(position))
-            .await?;
+        file.seek(tokio::io::SeekFrom::Start(position)).await?;
         let before = position;
         let mut body_error = None;
+        let mut interrupted = false;
         let mut stream = response.bytes_stream();
-        while let Some(piece) = stream.next().await {
+        loop {
+            let piece = tokio::select! {
+                biased;
+                _ = wait_cancel(&mut cancel) => {
+                    interrupted = true;
+                    None
+                }
+                piece = stream.next() => piece,
+            };
+            let Some(piece) = piece else {
+                break;
+            };
             match piece {
                 Ok(bytes) => {
                     if bytes.is_empty() {
                         continue;
                     }
-                    let remaining = (declared_end - position + 1) as usize;
-                    let take = bytes.len().min(remaining);
-                    file.write_all(&bytes[..take]).await?;
+                    let remaining = declared_end - position + 1;
+                    let take = usize::try_from(remaining)
+                        .map(|remaining| bytes.len().min(remaining))
+                        .unwrap_or(bytes.len());
+                    buffer.extend_from_slice(&bytes[..take]);
                     position += take as u64;
-                    chunk
-                        .downloaded
-                        .store(position - chunk.start, Ordering::Relaxed);
+                    if buffer.len() >= buffer_capacity {
+                        let written = buffer.len() as u64;
+                        file.write_all(&buffer).await?;
+                        buffer.clear();
+                        chunk
+                            .downloaded
+                            .store(position - chunk.start, Ordering::Relaxed);
+                        context.space.record(written).await?;
+                    }
                     progress.inc(index, take as u64);
                     if position > declared_end {
                         break;
@@ -1446,6 +2034,18 @@ async fn download_chunk(
                     break;
                 }
             }
+        }
+        if !buffer.is_empty() {
+            let written = buffer.len() as u64;
+            file.write_all(&buffer).await?;
+            buffer.clear();
+            chunk
+                .downloaded
+                .store(position - chunk.start, Ordering::Relaxed);
+            context.space.record(written).await?;
+        }
+        if interrupted {
+            bail!("download interrupted");
         }
 
         if position > before {
@@ -1474,7 +2074,9 @@ async fn download_chunk(
             "chunk {index}: {error:#}; retrying ({attempt}/{})",
             settings.max_retries
         ));
-        tokio::time::sleep(retry_delay(attempt)).await;
+        if !sleep_cancellable(retry_delay(attempt), &mut cancel).await {
+            bail!("download interrupted");
+        }
     }
 
     file.flush().await?;
@@ -1484,11 +2086,9 @@ async fn download_chunk(
 fn retry_delay(attempt: u32) -> Duration {
     let exponent = attempt.saturating_sub(1).min(5);
     let base = 500u64 * (1u64 << exponent);
-    let mut bytes = [0u8; 8];
-    let jitter = if getrandom::getrandom(&mut bytes).is_ok() {
-        u64::from_le_bytes(bytes) % (base / 2 + 1)
-    } else {
-        0
+    let jitter = match getrandom::u64() {
+        Ok(value) => value % (base / 2 + 1),
+        Err(_) => 0,
     };
     Duration::from_millis(base + jitter)
 }
@@ -1520,96 +2120,229 @@ async fn single_download(
     client: &Client,
     url: &Url,
     output: &Path,
-    total: Option<u64>,
+    total_hint: Option<u64>,
     content_encoding: Option<&str>,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
     settings: &Settings,
     options: &Options,
     guard: &OutputGuard,
     http: &HttpContext,
+    initial_response: Option<reqwest::Response>,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<()> {
     let pinned_encoding = content_encoding.unwrap_or("identity");
-    let (response, _request_url) =
-        send_with_redirects(client, url, http, None, None, Some(pinned_encoding)).await?;
-    let status = response.status();
-    if status == StatusCode::PARTIAL_CONTENT {
-        bail!("server returned HTTP 206 for a non-range request");
-    }
-    if !status.is_success() {
-        bail!("server returned HTTP {status} for {}", redacted_url(url));
-    }
-    let actual_encoding = parse_content_encoding(response.headers())?;
-    if actual_encoding.as_deref() != content_encoding {
-        return Err(anyhow::Error::new(ResourceChanged));
-    }
-    if is_multipart(response.headers()) {
-        bail!("server returned multipart/byteranges for a non-range request");
-    }
-    let total = response.content_length().or(total);
-    if let Some(total) = total {
-        check_size_limit(total, output, settings)?;
-    }
-
-    if !options.quiet {
-        println!(
-            "Downloading {} -> {} ({}, single connection; server does not support ranges)",
-            redacted_url(url),
-            output.display(),
-            total
-                .map(|size| HumanBytes(size).to_string())
-                .unwrap_or_else(|| "unknown size".to_string())
-        );
-    }
-
-    guard.set_len(0)?;
-    let mut file =
-        BufWriter::with_capacity(1024 * 1024, tokio::fs::File::from_std(guard.try_clone()?));
-    file.get_mut().seek(tokio::io::SeekFrom::Start(0)).await?;
-    let progress = Progress::new(total, &[], false, options.quiet);
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut next_space_check = 64 * 1024 * 1024u64;
-    let mut written = 0u64;
-    let mut stream = response.bytes_stream();
-    while let Some(piece) = stream.next().await {
-        let bytes = piece
-            .map_err(|error| error.without_url())
-            .context("reading response body")?;
-        if bytes.is_empty() {
-            continue;
+    let mut initial = initial_response;
+    let mut cancel = cancel.clone();
+    let mut attempt = 0u32;
+    let mut printed = false;
+    loop {
+        if *cancel.borrow() {
+            bail!("download interrupted");
         }
-        let next = written.saturating_add(bytes.len() as u64);
-        if settings.max_file_size > 0 && next > settings.max_file_size {
-            bail!(
-                "download exceeded max_file_size of {}",
-                HumanBytes(settings.max_file_size)
-            );
+        let response = match initial.take() {
+            Some(response) => response,
+            None => {
+                let mut request_cancel = cancel.clone();
+                let request_result = tokio::select! {
+                    biased;
+                    _ = wait_cancel(&mut request_cancel) => bail!("download interrupted"),
+                    result = send_with_redirects(
+                        client,
+                        url,
+                        http,
+                        None,
+                        None,
+                        Some(pinned_encoding),
+                    ) => result,
+                };
+                match request_result {
+                    Ok((response, _)) => response,
+                    Err(error) if error.is::<HttpPolicyError>() => return Err(error),
+                    Err(error) => {
+                        attempt += 1;
+                        if attempt > settings.max_retries {
+                            return Err(error).context(format!(
+                                "download failed after {} retries",
+                                settings.max_retries
+                            ));
+                        }
+                        if !options.quiet {
+                            eprintln!(
+                                "note: download attempt {attempt} failed: {error:#}; retrying"
+                            );
+                        }
+                        if !sleep_cancellable(retry_delay(attempt), &mut cancel).await {
+                            bail!("download interrupted");
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        let status = response.status();
+        if status == StatusCode::PARTIAL_CONTENT {
+            bail!("server returned HTTP 206 for a non-range request");
         }
-        if next >= next_space_check {
-            let available = fs4::available_space(parent)
-                .with_context(|| format!("checking free space in {}", parent.display()))?;
-            if next.saturating_add(settings.min_free_space) > available {
+        if retryable_status(status) {
+            let after = retry_after(response.headers());
+            discard_response(response).await;
+            attempt += 1;
+            if attempt > settings.max_retries {
                 bail!(
-                    "not enough free space after writing {}, available {}",
-                    HumanBytes(next),
-                    HumanBytes(available)
+                    "server returned HTTP {status} after {} retries",
+                    settings.max_retries
                 );
             }
-            next_space_check = next.saturating_add(64 * 1024 * 1024);
+            if !options.quiet {
+                eprintln!(
+                    "note: HTTP {status}; retrying ({attempt}/{})",
+                    settings.max_retries
+                );
+            }
+            if !sleep_cancellable(after.unwrap_or_else(|| retry_delay(attempt)), &mut cancel).await
+            {
+                bail!("download interrupted");
+            }
+            continue;
         }
-        file.write_all(&bytes).await?;
-        written = next;
-        progress.inc(0, bytes.len() as u64);
-    }
-    file.flush().await?;
-    if let Some(expected) = total {
-        if written != expected {
-            bail!("response ended after {written} of {expected} bytes");
+        if !status.is_success() {
+            bail!("server returned HTTP {status} for {}", redacted_url(url));
         }
+        let actual_encoding = parse_content_encoding(response.headers())?;
+        if actual_encoding.as_deref() != content_encoding {
+            return Err(anyhow::Error::new(ResourceChanged));
+        }
+        validate_response_validator(response.headers(), etag, last_modified)?;
+        if let (Some(expected), Some(actual)) = (total_hint, response.content_length()) {
+            if expected != actual {
+                return Err(anyhow::Error::new(ResourceChanged));
+            }
+        }
+        if is_multipart(response.headers()) {
+            bail!("server returned multipart/byteranges for a non-range request");
+        }
+        let total = response.content_length().or(total_hint);
+        if let Some(total) = total {
+            check_size_limit(total, output, settings)?;
+        }
+
+        if !printed {
+            printed = true;
+            if !options.quiet {
+                println!(
+                    "Downloading {} -> {} ({}, single connection; server does not support ranges)",
+                    redacted_url(url),
+                    output.display(),
+                    total
+                        .map(|size| HumanBytes(size).to_string())
+                        .unwrap_or_else(|| "unknown size".to_string())
+                );
+            }
+        }
+
+        guard.set_len(0)?;
+        let mut file =
+            BufWriter::with_capacity(1024 * 1024, tokio::fs::File::from_std(guard.try_clone()?));
+        file.get_mut().seek(tokio::io::SeekFrom::Start(0)).await?;
+        let progress = Progress::new(total, &[], false, options.quiet);
+        let parent = output_parent(output);
+        let mut next_space_check = SPACE_CHECK_INTERVAL;
+        let mut written = 0u64;
+        let mut stream = response.bytes_stream();
+        let mut body_error = None;
+        let mut interrupted = false;
+        loop {
+            let piece = tokio::select! {
+                biased;
+                _ = wait_cancel(&mut cancel) => {
+                    interrupted = true;
+                    None
+                }
+                piece = stream.next() => piece,
+            };
+            let Some(piece) = piece else {
+                break;
+            };
+            let bytes = match piece {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    body_error = Some(error.without_url());
+                    break;
+                }
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let next = written.saturating_add(bytes.len() as u64);
+            if settings.max_file_size > 0 && next > settings.max_file_size {
+                bail!(
+                    "download exceeded max_file_size of {}",
+                    HumanBytes(settings.max_file_size)
+                );
+            }
+            if next >= next_space_check {
+                check_write_space_async(
+                    parent.to_path_buf(),
+                    bytes.len() as u64,
+                    settings.min_free_space,
+                )
+                .await?;
+                next_space_check = next.saturating_add(SPACE_CHECK_INTERVAL);
+            }
+            file.write_all(&bytes).await?;
+            written = next;
+            progress.inc(0, bytes.len() as u64);
+        }
+        file.flush().await?;
+        if interrupted {
+            progress.finish();
+            bail!("download interrupted");
+        }
+        if let Some(error) = body_error {
+            progress.finish();
+            let error = anyhow::Error::new(error).context("reading response body");
+            attempt += 1;
+            if attempt > settings.max_retries {
+                return Err(error).context(format!(
+                    "download failed after {} retries",
+                    settings.max_retries
+                ));
+            }
+            if !options.quiet {
+                eprintln!(
+                    "note: {error:#}; retrying ({attempt}/{})",
+                    settings.max_retries
+                );
+            }
+            if !sleep_cancellable(retry_delay(attempt), &mut cancel).await {
+                bail!("download interrupted");
+            }
+            continue;
+        }
+        if let Some(expected) = total {
+            if written != expected {
+                progress.finish();
+                let error = anyhow!("response ended after {written} of {expected} bytes");
+                attempt += 1;
+                if attempt > settings.max_retries {
+                    return Err(error);
+                }
+                if !options.quiet {
+                    eprintln!(
+                        "note: {error:#}; retrying ({attempt}/{})",
+                        settings.max_retries
+                    );
+                }
+                if !sleep_cancellable(retry_delay(attempt), &mut cancel).await {
+                    bail!("download interrupted");
+                }
+                continue;
+            }
+        }
+        progress.finish();
+        return Ok(());
     }
-    progress.finish();
-    Ok(())
 }
 
 fn resolve_output(
@@ -1644,11 +2377,29 @@ fn filename_for(url: &Url, content_disposition: Option<&str>) -> String {
         .unwrap_or_else(|| "download".to_string())
 }
 
+fn is_unsafe_format_char(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
 fn sanitize_filename(name: &str) -> String {
     let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let mut cleaned = String::with_capacity(name.len());
     for character in name.chars() {
         if character.is_control()
+            || is_unsafe_format_char(character)
             || matches!(
                 character,
                 '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
@@ -1659,6 +2410,7 @@ fn sanitize_filename(name: &str) -> String {
             cleaned.push(character);
         }
     }
+    let cleaned: String = cleaned.nfc().collect();
     let cleaned = cleaned
         .trim()
         .trim_matches('.')
@@ -1710,12 +2462,7 @@ fn extract_filename(header: &str) -> Option<String> {
 
     if let Some(position) = lower.find("filename*=") {
         let value = take_param_value(&header[position + "filename*=".len()..]);
-        let encoded = value.rsplit('\'').next().unwrap_or(value);
-        let decoded = percent_encoding::percent_decode_str(encoded)
-            .decode_utf8_lossy()
-            .trim()
-            .to_string();
-        if !decoded.is_empty() {
+        if let Some(decoded) = decode_ext_value(value) {
             return Some(decoded);
         }
     }
@@ -1729,6 +2476,39 @@ fn extract_filename(header: &str) -> Option<String> {
     }
 
     None
+}
+
+fn decode_ext_value(value: &str) -> Option<String> {
+    let mut parts = value.splitn(3, '\'');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next();
+    let third = parts.next();
+    let (charset, encoded) = match (second, third) {
+        (Some(_), Some(encoded)) => (first.trim(), encoded),
+        _ => ("utf-8", value.rsplit('\'').next().unwrap_or(value)),
+    };
+    let bytes: Vec<u8> = percent_encoding::percent_decode_str(encoded).collect();
+    let decoded = if charset.is_empty()
+        || charset.eq_ignore_ascii_case("utf-8")
+        || charset.eq_ignore_ascii_case("utf8")
+    {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else if charset.eq_ignore_ascii_case("iso-8859-1")
+        || charset.eq_ignore_ascii_case("latin1")
+        || charset.eq_ignore_ascii_case("latin-1")
+        || charset.eq_ignore_ascii_case("us-ascii")
+        || charset.eq_ignore_ascii_case("ascii")
+    {
+        bytes.iter().map(|&byte| char::from(byte)).collect()
+    } else {
+        return None;
+    };
+    let decoded = decoded.trim().to_string();
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
 }
 
 fn take_param_value(value: &str) -> &str {
@@ -1843,7 +2623,11 @@ fn validate_partial_response(
             return Err(anyhow::Error::new(ResourceChanged));
         }
     }
-    validate_response_validator(response.headers(), context)?;
+    validate_response_validator(
+        response.headers(),
+        context.etag.as_deref(),
+        context.last_modified.as_deref(),
+    )?;
     if let Some(length) = response.content_length() {
         let expected = range.end - range.start + 1;
         if length != expected {
@@ -1853,21 +2637,31 @@ fn validate_partial_response(
     Ok(range.end)
 }
 
-fn validate_response_validator(headers: &HeaderMap, context: &ChunkContext) -> Result<()> {
-    if let Some(expected) = &context.etag {
-        if let Some(actual) = header_string(headers, "etag") {
-            if &actual != expected {
-                return Err(anyhow::Error::new(ResourceChanged));
-            }
-            return Ok(());
+fn validate_response_validator(
+    headers: &HeaderMap,
+    expected_etag: Option<&str>,
+    expected_last_modified: Option<&str>,
+) -> Result<()> {
+    let actual_etag = header_string(headers, "etag");
+    if let Some(expected) = expected_etag {
+        match actual_etag.as_deref() {
+            Some(actual) if actual == expected => return Ok(()),
+            Some(_) => return Err(anyhow::Error::new(ResourceChanged)),
+            None => {}
         }
     }
-    if let Some(expected) = &context.last_modified {
-        if let Some(actual) = header_string(headers, "last-modified") {
-            if &actual != expected {
-                return Err(anyhow::Error::new(ResourceChanged));
-            }
+    let actual_modified = header_string(headers, "last-modified");
+    if let Some(expected) = expected_last_modified {
+        match actual_modified.as_deref() {
+            Some(actual) if actual == expected => return Ok(()),
+            Some(_) => return Err(anyhow::Error::new(ResourceChanged)),
+            None => {}
         }
+    }
+    if expected_etag.is_some() || expected_last_modified.is_some() {
+        bail!(
+            "server omitted ETag and Last-Modified on a follow-up response; refusing to mix unverified responses"
+        );
     }
     Ok(())
 }
@@ -1923,12 +2717,12 @@ fn retryable_status(status: StatusCode) -> bool {
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds.min(300)));
+        return Some(Duration::from_secs(seconds.min(60)));
     }
     let when = httpdate::parse_http_date(value).ok()?;
     when.duration_since(std::time::SystemTime::now())
         .ok()
-        .map(|delay| delay.min(Duration::from_secs(300)))
+        .map(|delay| delay.min(Duration::from_secs(60)))
 }
 
 fn if_range_validator(probe: &Probe) -> Option<HeaderValue> {
@@ -1951,10 +2745,13 @@ fn if_range_validator(probe: &Probe) -> Option<HeaderValue> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_private_ip, parse_content_encoding, parse_content_range, parse_unsatisfied_total,
-        retryable_status, sanitize_filename, split_chunks,
+        extract_filename, is_private_ip, parse_content_encoding, parse_content_range,
+        parse_unsatisfied_total, retry_after, retryable_status, same_origin, sanitize_filename,
+        split_chunks,
     };
-    use reqwest::header::{HeaderMap, HeaderValue, CONTENT_ENCODING};
+    use reqwest::header::{HeaderMap, HeaderValue, CONTENT_ENCODING, RETRY_AFTER};
+    use std::time::Duration;
+    use url::Url;
 
     #[test]
     fn content_range_parsing() {
@@ -1979,6 +2776,7 @@ mod tests {
 
     #[test]
     fn chunk_plan_covers_file_exactly() {
+        assert!(split_chunks(0, 4).is_empty());
         for total in [1u64, 2, 9, 10, 11, 1_000_003] {
             for count in [1usize, 2, 3, 7, 16] {
                 let chunks = split_chunks(total, count);
@@ -2001,6 +2799,9 @@ mod tests {
         assert_eq!(sanitize_filename("CON"), "_CON");
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
         assert_eq!(sanitize_filename("COM1"), "_COM1");
+        assert_eq!(sanitize_filename("a\u{202e}txt"), "a_txt");
+        assert_eq!(sanitize_filename("zero\u{200b}width"), "zero_width");
+        assert_eq!(sanitize_filename("e\u{0301}"), "\u{e9}");
         assert!(sanitize_filename(&"a".repeat(500)).len() <= 200);
     }
 
@@ -2025,7 +2826,61 @@ mod tests {
         assert!(is_private_ip("127.0.0.1".parse().unwrap()));
         assert!(is_private_ip("10.1.2.3".parse().unwrap()));
         assert!(is_private_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_private_ip("224.0.0.1".parse().unwrap()));
+        assert!(is_private_ip("240.0.0.1".parse().unwrap()));
+        assert!(is_private_ip("192.0.0.8".parse().unwrap()));
+        assert!(is_private_ip("198.18.0.1".parse().unwrap()));
         assert!(is_private_ip("::1".parse().unwrap()));
+        assert!(is_private_ip("ff02::1".parse().unwrap()));
+        assert!(is_private_ip("fec0::1".parse().unwrap()));
+        assert!(is_private_ip("2002:0a00:0001::1".parse().unwrap()));
+        assert!(is_private_ip("64:ff9b::a00:1".parse().unwrap()));
+        assert!(is_private_ip("2001:0:0a00:0001::".parse().unwrap()));
+        assert!(is_private_ip(
+            "2001:0:0808:0808:0:0:3f57:fefe".parse().unwrap()
+        ));
+        assert!(is_private_ip("64:ff9b:1:a01:2:300::".parse().unwrap()));
+        assert!(!is_private_ip("2002:0808:0808::1".parse().unwrap()));
+        assert!(!is_private_ip("64:ff9b::808:808".parse().unwrap()));
+        assert!(!is_private_ip(
+            "2001:0:0808:0808:0:0:f7f7:fbfb".parse().unwrap()
+        ));
+        assert!(!is_private_ip("64:ff9b:1:808:8:800::".parse().unwrap()));
         assert!(!is_private_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn extended_filenames_decode_charsets() {
+        assert_eq!(
+            extract_filename("attachment; filename*=UTF-8''caf%C3%A9.txt").as_deref(),
+            Some("café.txt")
+        );
+        assert_eq!(
+            extract_filename("attachment; filename*=iso-8859-1''caf%E9.txt").as_deref(),
+            Some("café.txt")
+        );
+        assert_eq!(
+            extract_filename("attachment; filename*=x-unknown''abc.txt; filename=fallback.txt")
+                .as_deref(),
+            Some("fallback.txt")
+        );
+    }
+
+    #[test]
+    fn retry_after_is_capped() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("300"));
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn origin_comparison_is_host_case_insensitive() {
+        let left = Url::parse("https://example.com/a").unwrap();
+        let right = Url::parse("https://example.com/b").unwrap();
+        assert!(same_origin(&left, &right));
+        let other_port = Url::parse("https://example.com:8443/b").unwrap();
+        assert!(!same_origin(&left, &other_port));
+        let other_scheme = Url::parse("http://example.com/b").unwrap();
+        assert!(!same_origin(&left, &other_scheme));
     }
 }

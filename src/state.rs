@@ -120,19 +120,31 @@ pub fn state_path_for(output: &Path) -> PathBuf {
 }
 
 pub fn load_state(path: &Path) -> Option<SavedState> {
-    if fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+    let link_metadata = fs::symlink_metadata(path).ok()?;
+    if !link_metadata.file_type().is_file() {
         return None;
     }
-    let file = fs::File::open(path).ok()?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
     let metadata = file.metadata().ok()?;
-    if metadata.len() > MAX_STATE_BYTES {
+    if !metadata.file_type().is_file() || metadata.len() > MAX_STATE_BYTES {
         return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let euid = unsafe { libc::geteuid() };
-        if metadata.uid() != euid || metadata.permissions().mode() & 0o077 != 0 {
+        if metadata.uid() != euid
+            || metadata.permissions().mode() & 0o077 != 0
+            || metadata.dev() != link_metadata.dev()
+            || metadata.ino() != link_metadata.ino()
+        {
             return None;
         }
     }
@@ -178,6 +190,13 @@ impl StateSaver {
             chunks,
             file,
         }
+    }
+
+    pub fn progress_counts(&self) -> Vec<u64> {
+        self.chunks
+            .iter()
+            .map(|chunk| chunk.downloaded.load(Ordering::Relaxed))
+            .collect()
     }
 
     fn snapshot(&self) -> SavedState {
@@ -231,7 +250,11 @@ impl StateSaver {
             let _ = fs::remove_file(&tmp);
             return Err(error).with_context(|| format!("writing {}", tmp.display()));
         }
-        let _ = file.sync_all();
+        if let Err(error) = file.sync_all() {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(error).with_context(|| format!("syncing {}", tmp.display()));
+        }
         drop(file);
 
         if let Err(error) = replace_file(&tmp, &self.path) {

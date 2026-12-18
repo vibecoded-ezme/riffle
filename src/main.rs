@@ -48,6 +48,9 @@ async fn run(cli: Cli) -> Result<()> {
 
     let targets = make_targets(&cli)?;
     let expected_sha256 = cli.sha256.as_deref().map(parse_sha256_hex).transpose()?;
+    if expected_sha256.is_some() && cli.urls.len() > 1 {
+        bail!("--sha256 can only be used with a single URL");
+    }
 
     for (index, raw_url) in cli.urls.iter().enumerate() {
         let url = Url::parse(raw_url)
@@ -84,6 +87,9 @@ async fn run(cli: Cli) -> Result<()> {
         if let Some(ratio) = cli.max_decompression_ratio {
             settings.max_decompression_ratio = ratio;
         }
+        if let Some(secs) = cli.max_download_secs {
+            settings.max_download_secs = secs;
+        }
         if settings.http_version == "3" && url.scheme() != "https" {
             bail!("HTTP/3 requires an https URL");
         }
@@ -108,8 +114,8 @@ fn make_targets(cli: &Cli) -> Result<Vec<Target>> {
     };
 
     let text = output.as_os_str().to_string_lossy();
-    let wants_directory =
-        output.is_dir() || text.ends_with('/') || text.ends_with('\\') || count > 1;
+    let trailing_sep = text.ends_with('/') || (cfg!(windows) && text.ends_with('\\'));
+    let wants_directory = output.is_dir() || trailing_sep || count > 1;
     if wants_directory {
         if output.exists() && !output.is_dir() {
             bail!(
@@ -145,6 +151,7 @@ fn show_config(cli: &Cli, config: &Config, path: Option<&Path>) -> Result<()> {
         "max_decompression_ratio = {}",
         config.max_decompression_ratio
     );
+    println!("max_download_secs = {}", config.max_download_secs);
     println!("user_agent = {:?}", config.user_agent);
 
     if config.domains.is_empty() {
@@ -200,6 +207,9 @@ fn show_config(cli: &Cli, config: &Config, path: Option<&Path>) -> Result<()> {
         if let Some(ratio) = cli.max_decompression_ratio {
             settings.max_decompression_ratio = ratio;
         }
+        if let Some(secs) = cli.max_download_secs {
+            settings.max_download_secs = secs;
+        }
         println!("\n# effective settings for {display_url}");
         println!("host = {host:?}");
         println!("connections = {}", settings.connections);
@@ -214,6 +224,7 @@ fn show_config(cli: &Cli, config: &Config, path: Option<&Path>) -> Result<()> {
             "max_decompression_ratio = {}",
             settings.max_decompression_ratio
         );
+        println!("max_download_secs = {}", settings.max_download_secs);
         println!("matched_domain = {:?}", settings.matched_domain);
         println!("user_agent = {:?}", settings.user_agent);
         if !settings.headers.is_empty() {
