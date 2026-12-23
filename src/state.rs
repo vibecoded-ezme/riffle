@@ -7,9 +7,14 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 const STATE_VERSION: u32 = 3;
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STATE_CHUNKS: usize = 4096;
+const STATE_SUFFIX: &str = ".riffle.json";
+/// Common filename limit used to decide when the normal state name is too long.
+const MAX_FILENAME_BYTES: usize = 255;
 
 #[derive(Debug)]
 pub struct Chunk {
@@ -39,7 +44,7 @@ pub struct SavedChunk {
     pub downloaded: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SavedState {
     pub version: u32,
     pub url_hash: String,
@@ -53,14 +58,14 @@ pub struct SavedState {
 impl SavedState {
     pub fn is_compatible(
         &self,
-        url: &str,
+        url_hash: &str,
         total: u64,
         etag: Option<&str>,
         last_modified: Option<&str>,
         content_encoding: Option<&str>,
     ) -> bool {
         if self.version != STATE_VERSION
-            || self.url_hash != url_hash(url)
+            || self.url_hash != url_hash
             || self.total_size != total
             || self.content_encoding.as_deref() != content_encoding
         {
@@ -85,6 +90,9 @@ impl SavedState {
     }
 
     pub fn chunks_valid(&self, total: u64) -> bool {
+        if self.chunks.len() > MAX_STATE_CHUNKS {
+            return false;
+        }
         if self.chunks.is_empty() {
             return total == 0;
         }
@@ -93,13 +101,13 @@ impl SavedState {
             if chunk.start != expected || chunk.end < chunk.start {
                 return false;
             }
+            let Some(next) = chunk.end.checked_add(1) else {
+                return false;
+            };
             let len = chunk.end - chunk.start + 1;
             if chunk.downloaded > len {
                 return false;
             }
-            let Some(next) = chunk.end.checked_add(1) else {
-                return false;
-            };
             expected = next;
         }
         expected == total
@@ -114,8 +122,22 @@ impl SavedState {
 }
 
 pub fn state_path_for(output: &Path) -> PathBuf {
+    if let Some(name) = output.file_name() {
+        if name.len().saturating_add(STATE_SUFFIX.len()) > MAX_FILENAME_BYTES {
+            // Appending `.riffle.json` would exceed the filename limit. Use a
+            // short deterministic name in the same directory instead.
+            let mut hasher = Sha256::new();
+            hasher.update(name.as_encoded_bytes());
+            let digest: [u8; 32] = hasher.finalize().into();
+            let short = format!(
+                ".riffle-{}.riffle.json",
+                &crate::security::sha256_hex(&digest)[..32]
+            );
+            return output.with_file_name(short);
+        }
+    }
     let mut path = output.as_os_str().to_os_string();
-    path.push(".riffle.json");
+    path.push(STATE_SUFFIX);
     PathBuf::from(path)
 }
 
@@ -131,17 +153,20 @@ pub fn load_state(path: &Path) -> Option<SavedState> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_STATE_BYTES {
+    let metadata = crate::platform::verify_private_file(&file).ok()?;
+    if metadata.len() > MAX_STATE_BYTES {
         return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let euid = unsafe { libc::geteuid() };
-        if metadata.uid() != euid
-            || metadata.permissions().mode() & 0o077 != 0
+        if metadata.permissions().mode() & 0o077 != 0
             || metadata.dev() != link_metadata.dev()
             || metadata.ino() != link_metadata.ino()
         {
@@ -172,7 +197,7 @@ impl StateSaver {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         path: PathBuf,
-        url: String,
+        url_hash: String,
         total: u64,
         etag: Option<String>,
         last_modified: Option<String>,
@@ -182,7 +207,7 @@ impl StateSaver {
     ) -> Self {
         Self {
             path,
-            url_hash: url_hash(&url),
+            url_hash,
             total,
             etag,
             last_modified,
@@ -225,13 +250,16 @@ impl StateSaver {
             .sync_data()
             .context("syncing downloaded data before saving resume state")?;
         let data = serde_json::to_vec(&snapshot).context("serializing resume state")?;
-        let mut tmp = self.path.as_os_str().to_os_string();
-        tmp.push(format!(
-            ".{}.{}.tmp",
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp = parent.join(format!(
+            ".riffle-state.{}.{}.tmp",
             std::process::id(),
             crate::security::random_suffix()
         ));
-        let tmp = PathBuf::from(tmp);
 
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -247,6 +275,7 @@ impl StateSaver {
             }
         };
         if let Err(error) = file.write_all(&data) {
+            drop(file);
             let _ = fs::remove_file(&tmp);
             return Err(error).with_context(|| format!("writing {}", tmp.display()));
         }
@@ -257,63 +286,154 @@ impl StateSaver {
         }
         drop(file);
 
-        if let Err(error) = replace_file(&tmp, &self.path) {
+        if let Err(error) = fs::rename(&tmp, &self.path) {
             let _ = fs::remove_file(&tmp);
             return Err(error)
                 .with_context(|| format!("renaming {} to {}", tmp.display(), self.path.display()));
         }
-        sync_parent(&self.path);
+        crate::platform::sync_parent(&self.path);
         Ok(())
     }
 }
 
-pub(crate) fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            let mut backup = to.as_os_str().to_os_string();
-            backup.push(format!(
-                ".riffle-backup.{}.{}",
-                std::process::id(),
-                crate::security::random_suffix()
-            ));
-            let backup = PathBuf::from(backup);
-            fs::rename(to, &backup)?;
-            match fs::rename(from, to) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&backup);
-                    Ok(())
-                }
-                Err(error) => {
-                    let _ = fs::rename(&backup, to);
-                    Err(error)
-                }
-            }
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn url_hash(url: &str) -> String {
+pub(crate) fn url_hash(url: &Url) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(url.as_bytes());
+    hasher.update(canonical_url(url).as_bytes());
     let digest: [u8; 32] = hasher.finalize().into();
     crate::security::sha256_hex(&digest)
 }
 
-pub(crate) fn sync_parent(path: &Path) {
-    #[cfg(unix)]
-    {
-        if let Some(parent) = path.parent() {
-            if let Ok(directory) = fs::File::open(parent) {
-                let _ = directory.sync_all();
+/// Serializes a URL with the fragment removed and percent escapes normalized
+/// (uppercase hex, unreserved characters decoded) so equivalent URLs share a
+/// resume key.
+fn canonical_url(url: &Url) -> String {
+    let mut url = url.clone();
+    url.set_fragment(None);
+    let raw = url.as_str();
+    let bytes = raw.as_bytes();
+    let mut canonical = String::with_capacity(raw.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
+                (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
+            {
+                let value = (high << 4) | low;
+                if value.is_ascii_alphanumeric() || matches!(value, b'-' | b'.' | b'_' | b'~') {
+                    canonical.push(value as char);
+                } else {
+                    canonical.push('%');
+                    canonical.push(bytes[index + 1].to_ascii_uppercase() as char);
+                    canonical.push(bytes[index + 2].to_ascii_uppercase() as char);
+                }
+                index += 3;
+                continue;
             }
         }
+        let character = raw[index..].chars().next().expect("char boundary");
+        canonical.push(character);
+        index += character.len_utf8();
+    }
+    canonical
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use url::Url;
+
+    use super::{
+        state_path_for, url_hash, SavedChunk, SavedState, MAX_STATE_CHUNKS, STATE_VERSION,
+    };
+
+    fn state(chunks: Vec<SavedChunk>) -> SavedState {
+        SavedState {
+            version: STATE_VERSION,
+            url_hash: String::new(),
+            total_size: 1,
+            etag: None,
+            last_modified: None,
+            content_encoding: None,
+            chunks,
+        }
+    }
+
+    #[test]
+    fn state_validation_rejects_overflowing_and_excessive_chunks() {
+        let overflowing = state(vec![SavedChunk {
+            start: 0,
+            end: u64::MAX,
+            downloaded: 0,
+        }]);
+        assert!(!overflowing.chunks_valid(1));
+
+        let excessive = state(vec![
+            SavedChunk {
+                start: 0,
+                end: 0,
+                downloaded: 0,
+            };
+            MAX_STATE_CHUNKS + 1
+        ]);
+        assert!(!excessive.chunks_valid(1));
+    }
+
+    #[test]
+    fn state_validation_accepts_contiguous_chunks() {
+        let valid = state(vec![
+            SavedChunk {
+                start: 0,
+                end: 9,
+                downloaded: 4,
+            },
+            SavedChunk {
+                start: 10,
+                end: 19,
+                downloaded: 10,
+            },
+        ]);
+        assert!(valid.chunks_valid(20));
+    }
+
+    #[test]
+    fn long_output_names_use_short_state_paths() {
+        assert_eq!(
+            state_path_for(Path::new("dir/out.bin")),
+            PathBuf::from("dir/out.bin.riffle.json")
+        );
+        let first = Path::new("dir").join("a".repeat(250));
+        let second = Path::new("dir").join("b".repeat(250));
+        let first_state = state_path_for(&first);
+        let second_state = state_path_for(&second);
+        assert_eq!(first_state.parent(), Some(Path::new("dir")));
+        let name = first_state.file_name().unwrap().to_str().unwrap();
+        assert!(name.len() <= 255);
+        assert!(name.ends_with(".riffle.json"));
+        assert_ne!(first_state, second_state);
+    }
+
+    #[test]
+    fn url_hash_normalizes_equivalent_urls() {
+        let lower = Url::parse("https://example.com/a%2fb#fragment").unwrap();
+        let upper = Url::parse("https://example.com/a%2Fb").unwrap();
+        assert_eq!(url_hash(&lower), url_hash(&upper));
+
+        let escaped = Url::parse("https://example.com/%7Euser").unwrap();
+        let plain = Url::parse("https://example.com/~user").unwrap();
+        assert_eq!(url_hash(&escaped), url_hash(&plain));
+
+        let first_query = Url::parse("https://example.com/a?x=1").unwrap();
+        let second_query = Url::parse("https://example.com/a?x=2").unwrap();
+        assert_ne!(url_hash(&first_query), url_hash(&second_query));
     }
 }

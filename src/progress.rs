@@ -34,9 +34,11 @@ impl Progress {
         let multi = MultiProgress::with_draw_target(target);
         let done: u64 = stats.iter().map(|(_, downloaded)| downloaded).sum();
 
+        // Create bars with a hidden target so they cannot draw on their own
+        // before `MultiProgress::add` takes over and renders them as one block.
         let overall = match total {
             Some(size) => {
-                let bar = ProgressBar::new(size);
+                let bar = ProgressBar::with_draw_target(Some(size), ProgressDrawTarget::hidden());
                 bar.set_style(
                     ProgressStyle::with_template(
                         "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] \
@@ -49,7 +51,7 @@ impl Progress {
                 bar
             }
             None => {
-                let bar = ProgressBar::new_spinner();
+                let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::hidden());
                 bar.set_style(
                     ProgressStyle::with_template(
                         "{spinner:.green} [{elapsed_precise}] {bytes} ({bytes_per_sec})",
@@ -68,7 +70,8 @@ impl Progress {
         let mut chunks = Vec::new();
         if verbose {
             for (index, (length, downloaded)) in stats.iter().enumerate() {
-                let bar = ProgressBar::new(*length);
+                let bar =
+                    ProgressBar::with_draw_target(Some(*length), ProgressDrawTarget::hidden());
                 bar.set_style(
                     ProgressStyle::with_template(
                         "{prefix:>5} [{bar:30.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec})",
@@ -111,16 +114,17 @@ impl Progress {
             if inner.interactive {
                 let _ = inner.multi.println(message);
             } else {
-                eprintln!("{message}");
+                errln!("{message}");
             }
         }
     }
 
+    /// Finishes and clears the bars so subsequent output starts on a clean line.
     pub fn finish(&self) {
         if let Some(inner) = &self.inner {
-            inner.overall.finish();
+            inner.overall.finish_and_clear();
             for bar in &inner.chunks {
-                bar.finish();
+                bar.finish_and_clear();
             }
         }
     }

@@ -1,6 +1,6 @@
 [package]
 name = "riffle"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Parallel chunked file downloader with per-domain split configuration"
@@ -18,27 +18,33 @@ path = "src/main.rs"
 anyhow = "1"
 brotli = "9"
 clap = { version = "4", features = ["derive"] }
-dirs = "5"
+crc32fast = "1"
+dirs = "7"
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 fs4 = "1"
 getrandom = "0.4"
 futures-util = "0.3"
 httpdate = "1"
-indicatif = "0.17"
+indicatif = "0.18"
+md-5 = "0.11"
 percent-encoding = "2"
-reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "stream"] }
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "sync", "signal"] }
-toml = "0.8"
+toml = "1"
 unicode-normalization = "0.1"
 url = "2"
 zstd = "0.14"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [profile.release]
 lto = true

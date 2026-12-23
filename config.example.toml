@@ -1,56 +1,62 @@
 # riffle configuration
 #
 # Default location:
-#   ${XDG_CONFIG_HOME:-~/.config}/riffle/config.toml
+#   Linux:   ${XDG_CONFIG_HOME:-~/.config}/riffle/config.toml
+#   macOS:   ~/Library/Application Support/riffle/config.toml
+#   Windows: %APPDATA%\riffle\config.toml
 # Override with --config PATH or the RIFFLE_CONFIG environment variable.
 # Use --show-config to see the effective settings for a URL.
 
-# Connections used when no domain rule matches.
+# Connections used unless a matched domain rule or -n overrides them.
 default_connections = 4
 
-# Default hard cap. A domain rule may override it (raise or lower it).
+# Default hard cap. A domain rule may override it (raise or lower it), up to
+# the hard limit of 128 connections.
 max_connections = 16
 
-# Do not create more chunks than this many bytes each. Small files therefore
-# use fewer connections. Set to 0 to always use the requested split count.
+# Minimum target chunk size; limits the number of chunks for small files.
+# Set to 0 to disable this minimum (the file size still limits the split count).
 min_chunk_size = 1048576
 
-# Retries per chunk before the whole download fails.
+# Retries before failing a probe, chunk, or single-connection attempt
+# (capped at 100).
 max_retries = 5
 
-# HTTP timeouts in seconds.
+# HTTP timeouts in seconds. Set either to 0 to disable that timeout.
 connect_timeout_secs = 15
 read_timeout_secs = 60
 
 # Content codings to offer. Downloaded bytes are ranges of the encoded
 # representation and are decompressed after the transfer completes.
-# Set to "identity" to disable compression.
+# Set to "identity" to request uncompressed responses.
 accept_encoding = "gzip, deflate, br, zstd"
 
 # auto = negotiate HTTP/2 or HTTP/1.1; also accepts 1.1, 2, 3.
-# HTTP/3 needs a build with --features http3.
+# HTTP/3 needs a build with --features http3 and an https URL.
 http_version = "auto"
 
 # Maximum decoded/encoded size ratio for compressed transfers.
 # Set to 0 to disable the ratio limit.
 max_decompression_ratio = 1000
 
-# Abort the whole download if it takes longer than this many seconds.
-# Set to 0 to disable the overall deadline.
+# Abort a URL download if it takes longer than this many seconds.
+# Set to 0 to disable the deadline.
 max_download_secs = 86400
 
-# Refuse server-declared files larger than this (0 = unlimited).
+# Refuse final files larger than this many bytes (the decoded size for
+# compressed transfers; 0 = unlimited).
 max_file_size = 107374182400
 
 # Keep at least this much space free on the output filesystem.
 min_free_space = 67108864
 
-user_agent = "riffle/0.3.0"
+user_agent = "riffle/0.4.0"
 
 # ---------------------------------------------------------------------------
 # Per-domain rules
 # ---------------------------------------------------------------------------
-# Keys are case-insensitive glob patterns matched against the URL host:
+# Keys are case-insensitive glob patterns matched against the URL host
+# (Unicode IDN patterns match the punycode host; a trailing dot is ignored):
 #   "example.com"       exact host
 #   "*.example.com"     any subdomain (does NOT match the apex "example.com")
 #   "cdn?.example.*"    ? matches one character, * matches any run
@@ -61,7 +67,8 @@ user_agent = "riffle/0.3.0"
 # connections      default split count for this host
 # max_connections  hard cap for this host (overrides the global cap)
 # user_agent       override the global user agent
-# headers          extra request headers (e.g. Referer, Cookie, Authorization)
+# headers          extra request headers (e.g. Referer, Cookie, Authorization);
+#                  use the user_agent field instead of a User-Agent header
 
 # A host that only tolerates two connections.
 [domains."slow.example.com"]
