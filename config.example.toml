@@ -50,7 +50,7 @@ max_file_size = 107374182400
 # Keep at least this much space free on the output filesystem.
 min_free_space = 67108864
 
-user_agent = "riffle/0.4.0"
+user_agent = "riffle/0.4.1"
 
 # ---------------------------------------------------------------------------
 # Per-domain rules

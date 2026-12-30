@@ -41,7 +41,9 @@ chunks is arbitrary, and can be configured per domain.
   reassembled in order and decompressed after the transfer. Zlib and zstd use
   their C implementations; brotli uses the Rust crate.
 - Rust TLS (`rustls` with `aws-lc-rs`), no OpenSSL, so the same code builds
-  for glibc and musl targets.
+  for glibc and musl targets. On Android/Termux, certificates are loaded from
+  the system CA store (`SSL_CERT_FILE`/`SSL_CERT_DIR`, the Termux
+  `ca-certificates` bundle, or the Android system CA directory).
 - Refuses to overwrite existing files unless the download can be resumed or
   `--force` is given.
 - Checks file sizes against `max_file_size` (including the final decoded size
@@ -62,12 +64,13 @@ chunks is arbitrary, and can be configured per domain.
   unless `--allow-private` is set. System proxy environment variables are
   ignored so every connection is subject to that filter.
 - Redacts credentials and sensitive headers in `--show-config` output.
-- Linux, Windows and macOS on 64-bit targets.
+- Linux, Android/Termux, Windows and macOS on 64-bit targets.
 
 ## Install
 
 A C compiler (`cc`, or `clang` for cross builds) and CMake are needed to
-build the bundled zlib, zstd and aws-lc sources.
+build the bundled zlib, zstd and aws-lc sources. On Termux, install the CA
+bundle (`pkg install ca-certificates`) for HTTPS downloads.
 
 ```sh
 cargo install --locked --path .
@@ -209,7 +212,7 @@ accept_encoding = "gzip, deflate, br, zstd"
 http_version = "auto"
 max_decompression_ratio = 1000
 max_download_secs = 86400
-user_agent = "riffle/0.4.0"
+user_agent = "riffle/0.4.1"
 
 [domains."slow.example.com"]
 connections = 2

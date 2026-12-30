@@ -1379,7 +1379,49 @@ fn build_client(settings: &Settings, insecure: bool, allow_private: bool) -> Res
     if insecure {
         builder = builder.danger_accept_invalid_certs(true);
     }
+    #[cfg(target_os = "android")]
+    if !insecure {
+        // rustls-platform-verifier requires a JVM context to be installed by
+        // an Android app. Standalone CLI builds such as Termux do not have
+        // one, so load the system CA bundle directly instead.
+        builder = builder.tls_certs_only(android_root_certificates()?);
+    }
     builder.build().context("building HTTP client")
+}
+
+#[cfg(target_os = "android")]
+fn android_root_certificates() -> Result<Vec<reqwest::Certificate>> {
+    let mut result = rustls_native_certs::load_native_certs();
+    if result.certs.is_empty() {
+        for directory in [
+            "/system/etc/security/cacerts",
+            "/apex/com.android.conscrypt/cacerts",
+        ] {
+            let system =
+                rustls_native_certs::load_certs_from_paths(None, Some(Path::new(directory)));
+            if !system.certs.is_empty() {
+                result = system;
+                break;
+            }
+        }
+    }
+    if result.certs.is_empty() {
+        let detail = result
+            .errors
+            .first()
+            .map(|error| format!(": {error}"))
+            .unwrap_or_default();
+        bail!(
+            "no trusted CA certificates found{detail}; install ca-certificates or set SSL_CERT_FILE"
+        );
+    }
+    result
+        .certs
+        .into_iter()
+        .map(|certificate| {
+            reqwest::Certificate::from_der(certificate.as_ref()).context("invalid CA certificate")
+        })
+        .collect()
 }
 
 fn build_base_headers(settings: &Settings) -> Result<HeaderMap> {
